@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 56u
+#define FLYX_BACKEND_ABI_VERSION 57u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -646,13 +646,15 @@ typedef enum {
 typedef enum {
   FLYX_VPOS_NONE = 0,
   FLYX_VPOS_ADD_FIXED = 1,   /* pos_w [N, hidden] added directly row-by-row */
-  FLYX_VPOS_BILINEAR_2D = 2  /* pos_w [pos_grid_h * pos_grid_w, hidden] bilinearly interpolated (align_corners=1)
+  FLYX_VPOS_BILINEAR_2D = 2, /* pos_w [pos_grid_h * pos_grid_w, hidden] bilinearly interpolated (align_corners=1)
                               * and ordered into spatial-merge blocks of merge_size x merge_size */
+  FLYX_VPOS_BILINEAR_HALF_PIXEL = 3 /* half-pixel centers with border clamping */
 } flyx_vpos_kind;
 
 typedef enum {
   FLYX_VROPE_NONE = 0,
-  FLYX_VROPE_AXIAL_2D = 1    /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
+  FLYX_VROPE_AXIAL_2D = 1,   /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
+  FLYX_VROPE_PAIRWISE_WH = 2 /* adjacent pairs, width then height, one-based patch coordinates */
 } flyx_vrope_kind;
 
 typedef enum {
@@ -674,8 +676,9 @@ typedef struct {
   int32_t pos_grid_h;        /* base grid height (e.g. 48) */
   int32_t pos_grid_w;        /* base grid width (e.g. 48) */
   int32_t merge_size;        /* spatial merge factor (e.g. 2) for BILINEAR_2D ordering */
-  int32_t cls_token;         /* optional [hidden] prepended per image (-1 = none) */
-  int32_t pad0;
+  int32_t cls_token;         /* optional [hidden] prepended per image (-1 = none). With CLS, position mode is
+                              * NONE or BILINEAR_HALF_PIXEL and rotary mode is NONE or PAIRWISE_WH. */
+  int32_t cls_position;      /* optional [hidden] added to cls_token (-1 = none; ABI 57) */
   flyx_vnorm pre_norm;       /* optional norm after pos_embed (w = -1: none) */
 } flyx_vision_stem_block;
 
@@ -1151,8 +1154,9 @@ typedef struct {
   int32_t patch_dim;
   const int32_t* grid_thw;     /* [n_grids * 3]: (T, H_patches, W_patches) per image/tile */
   int32_t n_grids;
-  int32_t n_segs;              /* number of bidirectional attention segments */
-  const int32_t* cu_seqlens;   /* [n_segs + 1]: cumulative patch offsets (0 .. n_patches) */
+  int32_t n_segs;              /* number of attention segments; with a class token, 0 or n_grids */
+  const int32_t* cu_seqlens;   /* [n_segs + 1]: cumulative patch offsets (0 .. n_patches). Class tokens use
+                                * one segment per grid, inferred for n_segs=0 or supplied at grid boundaries. */
 } flyx_vision_input;
 
 /* Special prefill_snapshot() argument (ABI 44): suppress intra-pass snapshot capture for the next pass. */
