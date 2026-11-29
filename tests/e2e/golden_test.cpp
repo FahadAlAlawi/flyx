@@ -12,7 +12,8 @@
 // back, and that sessions' round graphs stay inside what they lease
 // (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers,
 // =dvgraphs: the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
-// MODEL --device-memory=graphs).
+// MODEL --device-memory=graphs).  --copy-ring: strata's copies in host memory
+// read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -1369,19 +1370,18 @@ void wide_block(const std::string& model, const std::string& backend,
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
 // tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
 // 16 rows at a time.
-void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
-  auto plain = make(model, backend, false);
-  auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+// `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
+void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
   std::vector<size_t> ks;
   for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
     if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
-  check(ks.size() == plan::wide_given_widths().size(), "wide rounds: lookup rounds of 31, 47 and 63 drafts lowered");
+  check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
-  Session sp(plain.get());
+  Session sp(plain);
   if (!init_checked(sp)) return;
   const std::vector<int32_t> ref = gen(sp, prompt, kTokens).tokens;
-  Session s(wide.get());
+  Session s(wide);
   if (!init_checked(s)) return;
   gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
   size_t at = 1;      // ref[at]: the token after the anchor
@@ -1404,7 +1404,7 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
     g.drafts_at = static_cast<int32_t>(prompt.size() + at);
     flyx_round_result r{};
     if (wide->api()->launch(wide->lookup_plan(k), s.seq(), &g) != 0 || wide->api()->read(s.seq(), &r) != 0) {
-      check(false, "wide rounds: launch and read");
+      check(false, what + ": launch and read");
       return;
     }
     for (int t = 0; t < r.n_tokens && same; ++t)
@@ -1415,10 +1415,127 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
     ++rounds;
   }
   check(same && rounds >= 4 && longest == FLYX_MAX_WIDE_ROWS - 1 && cut > 0,
-        "wide rounds: " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
+        what + ": " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
             (same ? "" : " (NOT: they differ at " + std::to_string(at) + ")") + " (" +
             std::to_string(at) + " of them; " + std::to_string(longest) + " accepted at most, " + std::to_string(cut) +
             " cut at a wrong draft)");
+}
+
+void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  auto plain = make(model, backend, false);
+  auto wide = make(model, backend, true, "none", false, "wide=1", true);  // lookup rounds only
+  wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+}
+
+flyx_graph_stats graph_stats(Engine* e, Session& s);
+
+// Strata's copies in host memory read through the copy ring a chunk of the scan's splits at a time
+// (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in buffers of 16,384, two to
+// four chunks a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
+// (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), plain decoding and each drafter's rows, and two
+// sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
+// buffers take no less than whole copies', whole).  Each session decodes, takes an edited prompt that keeps the first
+// 21,000 tokens (a rewind below the positions its round graphs were made for: they are made again), then one that
+// runs on past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the tokens of the
+// same engine with every copy on the GPU, whose scan reads the whole copies; the chunks' rounds hold graphs of more
+// nodes than whole copies' (their scans and copies a chunk: the chunks ran).  And wide lookup rounds (wide=1: a copy
+// staged once for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain decoding.
+void copy_ring_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& seed) {
+  if (backend != "cuda") return;
+  constexpr int kCtx = 32768, kChunk = 512, kN = 40, kFirst = 24000, kKept = 21000, kLast = 29600;
+  const std::string narrow = "strata_denom=8,strata_least=1";
+  std::vector<int32_t> first;
+  for (int i = 0; int(first.size()) < kFirst; ++i)
+    for (int32_t t : seed)
+      if (int(first.size()) < kFirst) first.push_back((t + 7 * i) % 300);
+  std::vector<int32_t> edited(first.begin(), first.begin() + kKept);
+  for (int i = 0; i < 300; ++i) edited.push_back((seed[size_t(i) % seed.size()] + 3 * i + 1) % 300);
+  auto engine = [&](bool spec, const std::string& drafter, const std::string& options, int copy_gpu) {
+    return make(model, backend, spec, drafter, false, narrow + (options.empty() ? "" : "," + options), false, kCtx,
+                kReferenceWidth, false, 0, "strata", copy_gpu, kChunk);
+  };
+  struct Run {
+    std::vector<int32_t> tokens;
+    int reused = -1;
+    flyx_graph_stats graphs{};  // the session's at its end: the graphs of the last request's rounds
+  };
+  // A session's three requests: the first prompt, the edited one, the edited one and its reply run on past kLast.
+  auto three = [&](Engine* e) {
+    Run out;
+    Session s(e);
+    if (!init_checked(s)) return out;
+    const auto a = gen(s, first, kN);
+    const auto b = gen(s, edited, kN);
+    std::vector<int32_t> longer = edited;
+    longer.insert(longer.end(), b.tokens.begin(), b.tokens.end());
+    for (int i = 0; int(longer.size()) < kLast; ++i) longer.push_back(first[size_t(i) % first.size()]);
+    const auto c = gen(s, longer, kN);
+    out.tokens = a.tokens;
+    out.tokens.insert(out.tokens.end(), b.tokens.begin(), b.tokens.end());
+    out.tokens.insert(out.tokens.end(), c.tokens.begin(), c.tokens.end());
+    out.reused = b.usage.reused_tokens;
+    out.graphs = graph_stats(e, s);
+    return out;
+  };
+  auto gpu = engine(false, "", "", -1);
+  check(gpu->kv_layout().device_positions == 0 && gpu->kv_layout().copy_host == 0,
+        "copy ring: the reference's K/V in host memory, its copies on the GPU");
+  // (A model with recurrent layers takes the edited prompt from its checkpoint before position kKept, or prefills it
+  // whole: either way its rounds' prefix goes back below the one their graphs were made for.)
+  const Run want = three(gpu.get());
+  check(want.tokens.size() == size_t(3 * kN) && want.reused <= kKept,
+        "copy ring: the reference decodes, the edited prompt reusing " + std::to_string(want.reused) + " tokens");
+  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.
+  const std::string chunked = "strata_copy_chunks=16";
+  auto hosted_whole = engine(false, "", "strata_copy_chunks=1", 0);
+  const Run whole = three(hosted_whole.get());
+  check(hosted_whole->kv_layout().copy_host > 0 && whole.tokens == want.tokens && whole.graphs.held > 0,
+        "copy ring, whole copies (strata_copy_chunks=1): every copy in host memory, the tokens of the copies on the "
+        "GPU");
+  hosted_whole.reset();
+  const struct {
+    const char* what;
+    bool spec;
+    std::string drafter, options;
+    bool own_scan;  // its scan's sums are not the tensor-core scan's: held to the copies on the GPU scanned the same
+    int graphs;     // against whole copies' graphs: 1 more (the chunks ran), 0 the same, -1 not compared
+  } cases[] = {
+      {"plain decoding", false, "", chunked, false, 1},
+      {"staged by the stage kernel (stage_dma=0)", false, "", chunked + ",stage_dma=0", false, 1},
+      {"copied on the attention's stream (stage_ahead=0)", false, "", chunked + ",stage_ahead=0", false, -1},
+      {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
+      {"MTP's rows", true, "mtp", chunked, false, -1},
+      {"the block drafter's rows", true, g_block, chunked, false, -1},
+      {"as the default chooses (whole copies here)", false, "", "", false, 0},
+  };
+  for (const auto& c : cases) {
+    const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
+    auto hosted = engine(c.spec, c.drafter, c.options, 0);
+    const int copies = hosted->kv_layout().copy_host;
+    const Run got = three(hosted.get());
+    const bool held = c.graphs < 0 || (c.graphs > 0 ? got.graphs.held > whole.graphs.held
+                                                    : got.graphs.held == whole.graphs.held);
+    check(copies > 0 && ref.tokens.size() == size_t(3 * kN) && got.tokens == ref.tokens && held,
+          std::string("copy ring, ") + c.what + ": every copy in host memory (" + std::to_string(copies) +
+              "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
+              " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");
+  }
+  {  // two sessions' rounds batched: each chunk copied on the batch's stream
+    auto hosted = engine(false, "", chunked, 0);
+    std::vector<int32_t> other = first;
+    other[0] = (other[0] + 5) % 300;
+    std::vector<size_t> plain_round;
+    for (size_t i = 0; i < hosted->widths().size() && plain_round.empty(); ++i)
+      if (hosted->widths()[i] == 0) plain_round.push_back(i);
+    if (!plain_round.empty())
+      batch_rounds(hosted.get(), {first, other}, {plain_round[0], plain_round[0]},
+                   "copy ring: two sessions' rounds batched, every copy in host memory");
+  }
+  {  // wide lookup rounds, their copies staged once for all of a round's rows
+    auto wide = make(model, backend, true, "none", false, narrow + ",wide=1", true, kCtx, kReferenceWidth, false, 0,
+                     "strata", 0, kChunk);
+    wide_rounds_of(gpu.get(), wide.get(), first, "copy ring, wide rounds of copies in host memory");
+  }
 }
 
 // K/V caches in host memory: with every position there, the reference's tokens, plain and with each
@@ -4308,12 +4425,23 @@ int main(int argc, char** argv) {
     memory_checks = args[i] == "--device-memory" ? "sessions" : args[i].substr(16);
     args.erase(args.begin() + ptrdiff_t(i));
   }
+  // --copy-ring, anywhere: strata's copies in host memory through the copy ring at long contexts alone
+  // (copy_ring_rounds; golden_cuda_copy_ring).
+  bool copy_ring = false;
+  for (size_t i = 1; i < args.size();) {
+    if (args[i] != "--copy-ring") {
+      ++i;
+      continue;
+    }
+    copy_ring = true;
+    args.erase(args.begin() + ptrdiff_t(i));
+  }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
                            memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]]  (--device-memory: the device memory "
-                         "checks alone)\n");
+                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]] [--copy-ring]  (--device-memory: the device "
+                         "memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
     return 2;
   }
   const std::string& dir = args[1];
@@ -4338,6 +4466,10 @@ int main(int argc, char** argv) {
   g_reference_width = g.value("width", 15);
   g_block = flyx::drafter_source_kind(model);
   if (args.size() > 5 && args[5] != "-") g_lora_file = args[5];
+  if (copy_ring) {
+    copy_ring_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+    return flyx::test::finish("golden_test");
+  }
   if (!memory_checks.empty()) {
     const auto prompt = g["cases"][0]["prompt"].get<std::vector<int32_t>>();
     if (memory_checks == "sessions") return device_memory(model, backend, prompt);
