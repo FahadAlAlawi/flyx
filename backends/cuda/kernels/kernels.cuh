@@ -151,8 +151,8 @@ struct KernelOptions {
   int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
-  int strata_from = -1;       // FLYX_KV_AUTO: rounds read the copy from this position on (-1: kStrataHostExact
-                              // past the device's part of the K/V)
+  int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
+                              // (-1: none given)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
   bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
@@ -1202,6 +1202,15 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, in
                       const DevParams* P_hot = nullptr, RelStrata rel = {}, const StrataChunks* chunks = nullptr);
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
+
+// Synthetic inputs for the eager probe. dst starts at element first in its plane, so a separately
+// allocated host suffix can reproduce the exact device history at the same positions.
+enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
+void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
+                       int bits = 2);
+// The probe's timing gate: `st` waits until the host writes nonzero to *open (mapped host memory), 2 s at most, so
+// the work queued behind it runs back to back once the host has queued all of it.
+void strata_probe_gate(const int* open, cudaStream_t st);
 
 // out = silu(a) * b, a and b are column blocks of the same rows.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);

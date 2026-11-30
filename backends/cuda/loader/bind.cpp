@@ -1986,7 +1986,11 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (state.kind != FLYX_STATE_KV || state.draft) continue;
     const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
     const uint64_t head_bytes = fp8 ? state.head_dim + sizeof(float) : state.head_dim * sizeof(uint16_t);
-    out->target_kv_bytes_per_position += 2ull * state.layers * state.n_kv * head_bytes;
+    // A sliding window's cache is a ring of its window's slots once the context passes them (KvBuf::swa_ring): fixed
+    // state, as a gated delta net's, not a position's K/V (Inkling-2's 40 window visits beside its 8 global ones).
+    // AUTO's compatibility switch counts it as the estimate did before ABI 60 (window_kv_bytes_per_position).
+    (state.window > 0 ? out->window_kv_bytes_per_position : out->target_kv_bytes_per_position) +=
+        2ull * state.layers * state.n_kv * head_bytes;
   }
   target_bytes = size_add(target_bytes, ple_bytes);
   out->draft_weights_bytes = cur_draft_bytes + dv_bytes + block_extra;
