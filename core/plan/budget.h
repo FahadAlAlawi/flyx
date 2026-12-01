@@ -4,9 +4,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
 
@@ -21,6 +23,9 @@ struct GpuHeld {
   uint64_t others = 0, runtime = 0;
   bool runtime_known = false;
 };
+
+// Minimum context length (and binary-search step granule) for fitted context / OOM reporting.
+inline constexpr int kLeastCtx = 1024;
 
 // A context shorter than the one wanted, where account() fitted it to memory: what a longer one did not fit in,
 // the GPU or the host memory K/V may take.
@@ -46,6 +51,9 @@ struct Budget {
   GpuHeld held;
   CtxLimit ctx_limit = CtxLimit::kNone;
   uint64_t ctx_need_more = 0;  // extra bytes on ctx_limit's side needed to reach the wanted context (0: unknown/none)
+  // Where host memory cannot hold the wanted context's part past the GPU: the longest it can (ctx_need_more is then the
+  // GPU's shortfall for that one); 0: the wanted context, or none.
+  int ctx_host_cap = 0;
   // Where a session's K/V caches go, the host memory that takes, and how much may be taken.
   flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   uint64_t session_host_bytes = 0, host_budget = 0;
@@ -86,12 +94,13 @@ struct KvTiers {
   // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
   // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
   int strata_from = FLYX_STRATA_INHERIT;
+  // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
+  HostKeepProfile host_keep_profile;
 };
 
-// The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a
-// sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
-// nothing else can have it back while the model is served.
-uint64_t host_keep(uint64_t total_ram);
+// The host memory K/V may take: explicit tiers.ram, or pinnable host/cgroup availability less host_keep() (or
+// tiers.ram_reserve) and tiers.reserved, scaled for measured pinning overhead.
+uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem);
 uint64_t host_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least
@@ -126,6 +135,10 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
              int min_ctx, const KvTiers& tiers, ResourceLedger* ledger, Budget* out, std::string* err,
              bool longest = false);
 
+// Rebill a wider prefill plan against the loaded weights and the already chosen layout.
+bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
+                     uint64_t host_room, ResourceLedger* ledger, Budget* out);
+
 // What holds the GPU besides the model, in words ("other programs and the driver hold 3.77 GB of its 17.09 GB,
 // flyx's own runtime 0.54 GB"); "" when nothing does or the backend reports no memory.
 std::string held_note(const GpuHeld& h);
@@ -148,6 +161,16 @@ int copy_words(int head_dim, int bits);
 // codes of each KV head (copy_words a head each), and their binary16 (lo, step) pairs.  The CUDA backend's copies of
 // 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
+
+// Where account() would place budget.layout's session had the sessions `room` device bytes (the load's joint fit: a
+// split with fewer resident experts; the plan chooser's candidates), with the same method and tiers, AUTO's switch
+// the backend's advice for that placement; false where it does not fit there or in the host budget.
+// `host_budget`: the host memory the session may take there (the load's, less what the split's offloaded weights take
+// more).  max_ctx: the session's context (0: the budget's); strata_from (not FLYX_STRATA_ADVISE): this switch instead
+// of the advice, as a session moved between placements keeps the one its snapshot was taken under.
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx = 0,
+                   int32_t strata_from = FLYX_STRATA_ADVISE);
 
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep

@@ -19,6 +19,7 @@
 #include <string>
 
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/hybrid_mailbox.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -176,6 +177,12 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
+  bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
+                              // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
+  int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
+                              // whole pass (MoeScratch::group_rows), the rounds' bits; 0, its 256-row chunks, the same
+                              // bits; 2, NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4 tensor cores where
+                              // they run (moe_w4a4_supported), another arithmetic contract (numerics.md), else as 1
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
@@ -289,6 +296,11 @@ struct Launch {
   // A round's rows (a sequence's own buffers): every row the bits of the 1..16-row kernels however many rows there
   // are (a wide lookup round's up to FLYX_MAX_WIDE_ROWS), never the prefill kernels'.
   bool round_rows = false;
+  // A prompt pass's rows where its caller splits them into several calls, or calls them as pairs (a row a routed pair,
+  // top_k 1), 0: the call's rows: a GGML block expert GEMM picks its kernel by the pass, so a split changes no row's
+  // bits and a pass of 16 rows or fewer takes the rounds' kernels however many pairs (moe.cu's moe_mma_rows,
+  // numerics class K).
+  int pass_rows = 0;
   // A pass only drafting reads (DV's canvas): a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt,
   // deterministic, not a row's bits alone.
   bool draft = false;
@@ -434,6 +446,7 @@ const char* gemm_tuning_name(int tuning);
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
+int gemm_tuning_expert_prefill(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -1960,20 +1973,50 @@ struct MoeTask {
   int nb;      // count of pairs in this tile (1..BM)
 };
 struct MoeScratch {
-  int* pairs = nullptr;        // [chunk_rows * max_top_k]
-  MoeTask* tasks = nullptr;    // [chunk_rows * max_top_k] (compacted per-expert BM-row tiles)
+  int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
+  MoeTask* tasks = nullptr;    // [max(chunk_rows, group_rows) * max_top_k] (compacted per-expert BM-row tiles)
   int* n_tasks = nullptr;      // [1]
-  float* down_buf = nullptr;   // [chunk_rows * max_top_k * H]
-  // Pre-staged activations (q8_* and bf16_a alias one buffer sized for stage_elems).
-  int8_t* q8_a = nullptr;      // [stage_elems]
-  float* q8_d = nullptr;       // [stage_elems / 32]
-  float* q8_s = nullptr;       // [stage_elems / 16]
+  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
+  // The q8 planes and bf16_a alias one buffer. Each view has its own capacity.
+  int8_t* q8_a = nullptr;      // [q8_capacity()]
+  float* q8_d = nullptr;       // [q8_capacity() / 32]
+  float* q8_s = nullptr;       // [q8_capacity() / 16]
   bf16* bf16_a = nullptr;      // [stage_elems]
   size_t stage_elems = 0;
+  // A packed prompt can reserve more 8-bit values than fit in the aliased bf16 view.
+  size_t prompt_q8_elems = 0;
+  size_t q8_capacity() const { return prompt_q8_elems ? prompt_q8_elems : stage_elems; }
   int chunk_rows = 0;
   int max_experts = 0;
   int max_top_k = 0;
+  // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
+  // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
+  int group_rows = 0;
+  // The inputs of NVFP4 experts with NVFP4 inputs (moe_nvfp4=2): a group's rows as moe_quant_a4 leaves them
+  // (moe_a4_bytes of them; null: none, those passes take bf16 inputs).
+  uint8_t* a4 = nullptr;
+  size_t a4_bytes = 0;
 };
+// ---- NVFP4 experts with NVFP4 inputs in prompt passes (sm_120a block-scaled FP4 tensor cores; moe_nvfp4=2) ----
+// FP4 terms an input value takes: its NVFP4 rounding, then the rounding of what that leaves under the same row scale.
+constexpr int kMoeA4Terms = 2;
+// The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
+constexpr int kMoeA4Rows = 64;
+// Whether this build has the kernels and the device runs them (compute capability 12.0).
+bool moe_w4a4_supported();
+// The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
+// [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
+size_t moe_a4_bytes(int rows, int K);
+// float32 rows x [rows][ldx] (K % 16 == 0) -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3
+// scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
+void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
+// The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
+// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): SiTU (fuse) or
+// both raw columns of each output; else the raw columns [pairs][ld_out] (gate|up) or the down projection into
+// down_buf's rows (is_down).  K % 128 == 0.
+void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
+              int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
+              const MoeScratch* sc, int max_tiles, const Launch& L);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2042,9 +2085,118 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
 // the ones this GEMM would group (0: group them here).
+// Reduce unweighted GPU and CPU slots in the router's original order.
+void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
+                   bool accumulate, cudaStream_t st);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0);
+
+// Cold slots use a valid temporary expert until the CPU result replaces them.
+struct ResidentRoutes {
+  int* ids = nullptr;
+  int experts = 0;
+  int* host_ids = nullptr;
+  const float* input = nullptr;
+  float* host_input = nullptr;
+  int width = 0;
+  uint32_t* ticket = nullptr;
+  uint32_t generation = 0;
+};
+struct GatherPlane {
+  const uint8_t* source;
+  uint8_t* target;
+  size_t stride;
+  int blocks;
+};
+struct GatherPlanes {
+  GatherPlane plane[3]{};
+  int count = 0, blocks = 0;
+};
+void gather_expert_planes(GatherPlanes planes, const int* ids, int* compact, int pairs, cudaStream_t stream);
+// A round's plan for gathering only its host-resident experts (ids: physical experts of `pairs` pairs, at most
+// kGatherPlanPairs).  Pair p keeps its id where resident[id], or once `copies` copies are taken; else its expert's
+// copy is `rank`, the experts' order of first occurrence, and p's id becomes split + rank.  copy_slot[p]: the copy pair
+// p makes (its expert's first pair), -1 none.  One block.
+constexpr int kGatherPlanPairs = 1024;
+void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, int copies, int* out_ids,
+                 int* copy_slot, cudaStream_t st);
+// Expert ids[p]'s planes to copy copy_slot[p] of the planes' targets, for each p with copy_slot[p] >= 0.
+void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
+// Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page
+// (grant_host_reads), the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
+void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
+
+// ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
+// A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
+// sequence's mailbox: hybrid_publish picks them and rings, the GPU's gate|up GEMM runs on ids_out (their pairs -1),
+// hybrid_wait takes the CPU's answer or, past wait_us, gives up on it, and hybrid_finish writes those pairs' gate|up
+// (the CPU's sums, or its own) where the GEMM writes the others'.
+constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
+struct HybridPublish {
+  const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
+  const int* ids = nullptr;     // the gate|up GEMM's expert ids for them (the slots, or gather_plan's)
+  const int* copies = nullptr;  // gather_plan's copy slots (null: no gather)
+  int rows = 0, top_k = 0, experts = 0;
+  const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
+  HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
+  // The online bias (mapped host memory the CPU's pool tunes, HybridPool::tune; null: none) and this layer's and row
+  // class's slot in it: added to the table's take, the sum clamped to [0, the candidates, kHybridMaxJobs].
+  const volatile uint8_t* share = nullptr;
+  int slot = 0;
+  const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
+  const float* q8_d = nullptr;
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
+  const uint8_t* payload = nullptr;   // the gate|up weights (ExpertMat::blk) and an expert's bytes and scales in them
+  const uint16_t* scales = nullptr;
+  size_t expert_payload = 0, expert_scales = 0;
+  const float* gains = nullptr;       // ExpertMat::rs
+  HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
+  uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
+  HybridVisit* visit = nullptr;
+  int* ids_out = nullptr;
+  int* copies_out = nullptr;          // gather_plan's copy slots without the CPU's (with copies)
+};
+void hybrid_publish(const HybridPublish& a, cudaStream_t st);
+void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
+struct HybridFinish {
+  const HybridMailbox* box = nullptr;
+  const HybridVisit* visit = nullptr;
+  const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
+  const float* q8_d = nullptr;
+  const float* q8_s = nullptr;
+  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs)
+  const uint16_t* D = nullptr;
+  const float* RS = nullptr;
+  int N = 0, I = 0, K = 0, top_k = 0;
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
+  float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
+  int ld_out = 0;
+  bf16* act_bf16 = nullptr;
+};
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
+void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
+
+void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st);
+void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
+                   ResidentRoutes resident = {});
+void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
+
+// For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
+struct BankRange {
+  int first = -1, count = 0;
+};
+struct BankDispatch {
+  BankRange range;
+  bool defer_reduce = false;
+};
+int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
+                     float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
+                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank);
+void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
+                   int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
+                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Weighted sum of n_taps tapped features [rows, ld_feats] -> RMSNorm -> out [rows, H].

@@ -1887,6 +1887,7 @@ int probe(flyx_device_info* out) {
   *out = {};
   std::snprintf(out->name, sizeof(out->name), "cpu (float64 reference)");
   out->fp4_inputs = 1;  // round_nvfp4, in float64
+  out->max_prefill_rows = 0;  // unlimited
   return 0;
 }
 
@@ -3220,6 +3221,9 @@ const flyx_backend_api kApi = {
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
     nullptr,  // prepare_strata_advice: it reads every position exactly, nothing to measure
+    nullptr,  // request_boundary
+    nullptr,  // set_expert_residency: it maps no experts
+    nullptr,  // link_rate: CPU reference has no host-to-device bus
 };
 
 }  // namespace
