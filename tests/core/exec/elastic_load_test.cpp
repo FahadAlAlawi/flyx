@@ -209,6 +209,36 @@ uint64_t g_est_session = 0;
 uint64_t g_host_staging_bytes = 0;
 // GPU-only K/V (e.g., QSA): session_bytes grows with max_ctx on GPU and ignores host tiering (0 copies, 0 host K/V).
 bool g_gpu_only_kv = false;
+// Bounded sliding-window K/V (e.g., Inkling-2-Mini's 40 SWA layers): GPU-resident up to g_swa_window tokens.
+// When g_swa_window < 0, derive the window from desc->states[i].window (the real production model descriptor path).
+uint64_t g_window_kv_row_bytes = 0;
+int g_swa_window = 0;
+int g_open_desc_swa_window = 0;
+// When true with g_mapped_experts or g_layer_caps, offloaded weights are pinned-only (mapped or cudaHostAlloc).
+bool g_pinned_only_offload = false;
+
+int desc_max_swa_window(const flyx_model_desc* desc) {
+  int w = 0;
+  if (!desc) return 0;
+  for (int i = 0; i < desc->n_states; ++i)
+    if (desc->states[i].kind == FLYX_STATE_KV && desc->states[i].window > w) w = desc->states[i].window;
+  return w;
+}
+
+bool patch_gguf_u32(const std::string& src, const std::string& dst, const std::string& key, uint32_t value) {
+  std::ifstream in(src, std::ios::binary);
+  if (!in) return false;
+  std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const size_t pos = data.find(key);
+  if (pos == std::string::npos || pos + key.size() + 8 > data.size()) return false;
+  uint32_t type = 0;
+  std::memcpy(&type, data.data() + pos + key.size(), 4);
+  if (type != 4u) return false;  // GGUF_TYPE_UINT32
+  std::memcpy(&data[pos + key.size() + 4], &value, 4);
+  std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+  out.write(data.data(), std::streamsize(data.size()));
+  return out.good();
+}
 // Per-token non-KV metadata (like CUDA's 4 B/token s->oracle) and conservative pre-open session overestimate.
 uint64_t g_est_oracle_per_tok = 0;
 uint64_t g_est_session_more = 0;
@@ -311,22 +341,33 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
                                     ? (raw_kept / g_expert_page_bytes) * g_expert_page_bytes
                                     : raw_kept;
     out->weights_bytes = g_target_bytes + draft_b + kept_bytes;
-    out->offload_pageable_bytes = total_exp > kept_bytes ? total_exp - kept_bytes : 0;
-    if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
+    const uint64_t off_bytes = total_exp > kept_bytes ? total_exp - kept_bytes : 0;
+    if ((g_mapped_experts || g_layer_caps) && g_pinned_only_offload) {
+      out->offload_pinned_bytes = off_bytes;
+      out->offload_pageable_bytes = 0;
+    } else {
+      out->offload_pageable_bytes = off_bytes;
+      if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
+    }
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
+  out->window_kv_bytes_per_position = g_window_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
   out->min_runtime_bytes = 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
+    const int est_ctx = std::max(0, opts ? opts->max_ctx : 0);
+    const int swa_win = g_swa_window < 0 ? desc_max_swa_window(desc) : g_swa_window;
+    const uint64_t swa_bytes =
+        g_window_kv_row_bytes > 0 && swa_win > 0 ? uint64_t(std::min(est_ctx, swa_win)) * g_window_kv_row_bytes : 0;
     if (g_gpu_only_kv && g_seq_per_ctx_bytes > 0) {
-      const uint64_t full = g_seq_fixed_bytes + uint64_t(std::max(0, opts ? opts->max_ctx : 0)) * g_seq_per_ctx_bytes;
+      const uint64_t full = g_seq_fixed_bytes + swa_bytes + uint64_t(est_ctx) * g_seq_per_ctx_bytes;
       out->session_bytes = full - std::min(full, g_est_session_less) + g_est_session_more;
     } else {
       out->session_bytes = (g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less)) +
-                           uint64_t(std::max(0, opts ? opts->max_ctx : 0)) * g_est_oracle_per_tok + g_est_session_more;
+                           swa_bytes + uint64_t(est_ctx) * g_est_oracle_per_tok + g_est_session_more;
     }
     if (g_est_session_capped_delta && g_layer_caps && opts && opts->gpu_layers_plus_one != 0)
       out->session_bytes += g_est_session_capped_delta;
@@ -349,6 +390,7 @@ int refused() {
 
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
+  g_open_desc_swa_window = desc_max_swa_window(desc);
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
@@ -485,14 +527,18 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
   if (rc) {
     g_err = g_backend->last_error();
   } else if (g_seq_per_ctx_bytes > 0) {
+    const int swa_win = g_swa_window < 0 ? g_open_desc_swa_window : g_swa_window;
+    const uint64_t swa_bytes = g_window_kv_row_bytes > 0 && swa_win > 0
+                                   ? uint64_t(std::min(std::max(layout->max_ctx, 0), swa_win)) * g_window_kv_row_bytes
+                                   : 0;
     if (g_gpu_only_kv) {
-      out->device = uint64_t(std::max(layout->max_ctx, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
+      out->device = uint64_t(std::max(layout->max_ctx, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes + swa_bytes;
       out->host = 0;
       out->device_positions = layout->max_ctx;
       out->copies = 0;
     } else {
       const int dev_pos = std::min(layout->max_ctx, layout->device_positions);
-      out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
+      out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes + swa_bytes;
       out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
       if (out->host) out->device += g_host_staging_bytes;
     }
@@ -517,7 +563,9 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     constexpr int kFloor = 1024;
     const int ctx = layout->max_ctx, dev = std::clamp(layout->device_positions, 0, ctx);
     out->device_positions = dev;  // the part priced (cpu_ref reports every position, a host backend's)
-    out->host_mapped = uint64_t(ctx - dev) * g_seq_per_ctx_bytes;
+    out->host_mapped = g_opaque_options.find("pageable_kv=on") != std::string::npos
+                           ? 0
+                           : uint64_t(ctx - dev) * g_seq_per_ctx_bytes;
     int from = ctx;
     if (layout->method == FLYX_KV_STRATA) {
       from = 0;
@@ -873,6 +921,10 @@ void reset_hooks() {
   g_est_session = 0;
   g_host_staging_bytes = 0;
   g_gpu_only_kv = false;
+  g_window_kv_row_bytes = 0;
+  g_swa_window = 0;
+  g_open_desc_swa_window = 0;
+  g_pinned_only_offload = false;
   g_est_oracle_per_tok = 0;
   g_est_session_more = 0;
   g_layer_bytes = 0;
@@ -2176,6 +2228,64 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               " positions refused, " + std::to_string(after.experts) + " and " + std::to_string(after.device_positions) +
               " now; " + vc.why + ")");
   }
+  {  // plan_boundary state snapshot uses HostBuffer (cudaHostAlloc / new[]), NOT cuMemCreate(HOST): under a warm
+     // driver pool (24 GiB pinnable, 0 GiB pageable left), plan_boundary must refuse the move instead of snapshots
+     // leaking into the warm pool and OOM-killing the cgroup.
+    bool tight_snap = false;
+    const os::ScopedHostMemoryForTest snap_warm_pool([&] {
+      os::HostMemory m;
+      m.host_total = 64ull << 30;
+      m.host_available = 31ull << 30;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = 45ull << 30;
+      m.cgroup_kernel = 24ull << 30;
+      m.cgroup_kernel_reclaimable = 23ull << 30;
+      m.cgroup_available = tight_snap ? (128ull << 20) : (16ull << 30);
+      m.cgroup_non_file_available = m.cgroup_available;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.total = m.cgroup_limit;
+      m.available = m.cgroup_available;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    setup();
+    Engine wp;
+    EngineOptions eo = options("");
+    eo.ram_reserve = 128ull << 20;
+    if (!wp.load(model, eo, &err)) {
+      check(false, "request plans: warm-pool snapshot refusal: load: " + err);
+      return;
+    }
+    Session ws(&wp);
+    if (!ws.init(&err)) {
+      check(false, "request plans: warm-pool snapshot refusal: session: " + err);
+      return;
+    }
+    request(ws, short_prompt, 8, &r);  // populate session state so state_bytes > 0
+    Engine::PlanQuery lq;
+    lq.prompt = static_cast<int>(long_prompt.size());
+    lq.reused = 8;
+    lq.expected_length = lq.prompt + 32;
+    const int at = wp.plan_facts(ws.plan()).experts;
+    const Engine::PlanEstimate est = wp.plan_estimate(lq, ws.plan());
+    tight_snap = true;  // pageable room = 128 MiB - 128 MiB = 0, pinned room = 24 GiB - 128 MiB >> est.state_bytes
+    const int saves_before = g_save_calls;
+    GenerateRequest gr;
+    gr.prompt = long_prompt;
+    gr.max_new_tokens = 32;
+    wp.generation_began();
+    std::string note;
+    const bool moved = wp.plan_boundary(ws, gr, 8, &note);
+    wp.generation_ended();
+    check(est.ok && est.experts != at && est.state_bytes > 0 && !moved && g_save_calls == saves_before &&
+              note.find("does not fit in the host memory free") != std::string::npos,
+          "plan_boundary refuses state snapshot when pageable host room is 0 despite 24 GiB warm driver pool (" +
+              note + ")");
+  }
   {  // A move down undone, its way back refused once by the driver (a remap, for a moment): the same count again,
      // not a step down (it walked the split down on any error)
     setup();
@@ -2847,6 +2957,205 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
             std::to_string(e.budget().sessions_room >> 20) + " MiB (" + std::to_string(room >> 20) + "), the ledger " +
             std::to_string(e.ledger().used() >> 20) + " MiB in use (" + std::to_string(used >> 20) +
             "), the device's weights back (" + c.why + ")");
+  // Production SWA path via real desc.states[i].window (no mock g_swa_window):
+  // 1) Target SWA (unmodified tiny_inkling2_bf16.gguf, real desc.states[i].window = 8): fit_before_open reads
+  //    max_swa_window = 8 from desc.states and probes at 8 + 5120 = 5128 and 9224 (distinct from the 4096 fallback
+  //    9216/13312 and non-SWA 512/4096), loading cleanly while true gpu_only_kv still fast-fails before open().
+  // 2) Multi-window (target window = 8, DSpark draft window = 8192 > fit_ctx = 4096): max_swa_window must include
+  //    draft states (8192 > 8) and probe at 8192 + 5120 = 13312 and 17408 (past the 8192 window); skipping draft
+  //    states would probe 5128/9224 inside the draft SWA ring and falsely fast-fail as gpu_only_kv.
+  {
+    const auto dir = std::filesystem::path(model).parent_path();
+    const auto pid = std::to_string(os::process_id());
+    const auto tmp = std::filesystem::temp_directory_path();
+    const std::string dspark_8k = (tmp / ("flyx_swa_dspark8k_" + pid + ".gguf")).string();
+    struct Cleanup {
+      std::string file;
+      ~Cleanup() {
+        std::error_code ec;
+        if (!file.empty()) std::filesystem::remove(file, ec);
+      }
+    } cleanup{dspark_8k};
+    const std::string dspark_src = (dir / "dspark-tiny-q8.gguf").string();
+    const bool okd =
+        std::filesystem::exists(dspark_src) && patch_gguf_u32(dspark_src, dspark_8k, "dflash.attention.sliding_window", 8192);
+    check(okd, "patched real dspark-tiny-q8.gguf dflash.attention.sliding_window to 8192");
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    const os::ScopedHostMemoryForTest swa_host([] {
+      os::HostMemory m;
+      m.total = m.host_total = 32ull << 30;
+      m.available = m.host_available = g_open_calls > 0 ? (8192ull << 20) : (6400ull << 20);
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    auto run_real_swa = [&](const std::string& mpath, const std::string& dpath, bool gpu_only, uint64_t est_more,
+                            uint64_t free_extra, int expect_lo, int expect_hi) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_pinned_only_offload = g_est_runtime = g_strata = true;
+      g_gpu_only_kv = gpu_only;
+      g_model_experts = 8;
+      g_target_bytes = 5ull << 30;
+      g_dflash_bytes = 0;
+      g_dflash_savings = 0;
+      g_expert_bytes = 1536ull << 20;
+      g_ws_per_row = 256ull << 10;
+      g_window_kv_row_bytes = 160ull << 10;
+      g_swa_window = -1;  // derive window directly from real desc->states[i].window!
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 32ull << 10;
+      g_seq_fixed_bytes = g_est_session = 64ull << 20;
+      g_est_oracle_per_tok = 4;
+      g_est_session_more = est_more;
+      g_allocator_experts = 4;
+      g_total_vram = 16ull << 30;
+      g_free_vram = reserve + (11ull << 30) + free_extra;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;  // fit_ctx (4096) < draft window (8192)
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.plan_switch = "off";
+      if (dpath.empty()) {
+        eo.speculative = false;
+        eo.drafter = "none";
+      } else {
+        eo.speculative = true;
+        eo.drafter = "dspark";
+        eo.drafter_files = {dpath};
+      }
+      Engine eng;
+      std::string load_err;
+      const bool ok = eng.load(mpath, eo, &load_err);
+      const bool probed_lo = std::find(g_est_ctx.begin(), g_est_ctx.end(), expect_lo) != g_est_ctx.end();
+      const bool probed_hi = std::find(g_est_ctx.begin(), g_est_ctx.end(), expect_hi) != g_est_ctx.end();
+      return std::tuple{ok, g_open_calls, probed_lo && probed_hi, load_err};
+    };
+    // 1) Real target SWA window=8: probes 5128 & 9224 (reading desc.states[i].window, not 4096 fallback) and loads.
+    const auto r_tgt = run_real_swa(model, "", false, 128ull << 20, 192ull << 20, 5128, 9224);
+    check(std::get<0>(r_tgt) && std::get<1>(r_tgt) >= 1 && std::get<2>(r_tgt),
+          "real target desc.states[i].window=8 probes 5128/9224 and loads cleanly: " + std::get<3>(r_tgt));
+    const auto r_tgt_gpu = run_real_swa(model, "", true, 0, 180ull << 20, 5128, 9224);
+    check(!std::get<0>(r_tgt_gpu) && std::get<1>(r_tgt_gpu) == 0 && std::get<2>(r_tgt_gpu) &&
+              std::get<3>(r_tgt_gpu).find("Not enough VRAM") != std::string::npos,
+          "real target desc.states[i].window=8 with true gpu_only_kv fast-fails before open(): " +
+              std::get<3>(r_tgt_gpu));
+    // 2) Multi-window (target window=8 + draft DSpark window=8192) at fit_ctx=4096: must pick max=8192 (including
+    // draft state!) and probe 13312/17408 instead of probing 5128/9224 inside the draft SWA ring.
+    if (okd) {
+      const auto r_multi = run_real_swa(model, dspark_8k, false, 128ull << 20, 832ull << 20, 13312, 17408);
+      check(std::get<0>(r_multi) && std::get<1>(r_multi) >= 1 && std::get<2>(r_multi),
+            "multi-window (target 8 + draft 8192) at fit_ctx=4096 scans draft SWA window=8192 (probes 13312/17408) "
+            "and loads: " +
+                std::get<3>(r_multi));
+      const auto r_multi_gpu = run_real_swa(model, dspark_8k, true, 0, 750ull << 20, 13312, 17408);
+      check(!std::get<0>(r_multi_gpu) && std::get<1>(r_multi_gpu) == 0 && std::get<2>(r_multi_gpu) &&
+                std::get<3>(r_multi_gpu).find("Not enough VRAM") != std::string::npos,
+            "multi-window (target 8 + draft 8192) with true gpu_only_kv still fast-fails before open(): " +
+                std::get<3>(r_multi_gpu));
+    }
+  }
+  // 3) Pre-open joint_fit_of under Linux 7.0 warm driver pool (6 GiB pageable, 24 GiB pinnable): long-context mapped
+  //    K/V (8 GiB > 6 GiB pageable) beside mapped experts carrying pageable offload bytes must deduct session_host via
+  //    minus_mapped (not minus) so pre-open joint-fit still lowers experts in a single open.
+  // 4) Post-open fewer-experts joint-fit loop (engine.cpp: place_in_room(..., 0, FLYX_STRATA_ADVISE, pg_left)):
+  //    when real session VRAM exceeds the pre-open estimate and pg_left (~1.25 GiB) is positive if truncated to int
+  //    max_ctx, place_in_room must use budget_.layout.max_ctx (0) and enforce pg_left as host_pageable_budget,
+  //    reopening at fewer experts.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    const os::ScopedHostMemoryForTest warm_host([] {
+      os::HostMemory m;
+      m.total = 32ull << 30;
+      m.available = 6ull << 30;
+      m.host_total = 32ull << 30;
+      m.host_available = 24ull << 30;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = 32ull << 30;
+      m.cgroup_available = 6ull << 30;
+      m.cgroup_non_file_available = 6ull << 30;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.cgroup_current = 26ull << 30;
+      m.cgroup_anon = 8ull << 30;
+      m.cgroup_kernel = 18ull << 30;
+      m.cgroup_kernel_reclaimable = 18ull << 30;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    // Pre-open joint_fit_of with warm driver pool + 8 GiB mapped K/V + mapped experts carrying pageable offload bytes.
+    {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_split_memory = g_strata = true;
+      g_pinned_only_offload = false;  // each offloaded expert reports both offload_pinned and offload_pageable bytes
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 512ull << 10;  // 16K ctx = 8 GiB mapped K/V (> 6 GiB pageable)
+      g_seq_fixed_bytes = 64ull << 20;
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    1024 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.joint_fit = "on";
+      eo.max_ctx = 16384;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 256;
+      eo.kv_method = "exact";
+      eo.kv_ram = -1;
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      Engine e_jf;
+      std::string err;
+      const bool ok = e_jf.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && kept < 4 && g_open_calls == 1,
+            "Linux 7.0 warm pool: pre-open joint_fit_of uses minus_mapped so 8 GiB mapped K/V still lowers experts "
+            "with pageable offload bytes in 1 open (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    // Post-open joint-fit loop: pre-open estimate omits 768 MiB real session VRAM (g_extra_fn), so open #1 keeps 4
+    // experts; post-open joint-fit tries fewer experts with pg_left (~1.25 GiB > 0 as int) and must reopen at < 4.
+    {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_split_memory = g_strata = g_pinned_only_offload = true;
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;  // 4K ctx = 1 GiB K/V
+      g_seq_fixed_bytes = 64ull << 20;
+      g_extra_fn = [](int, bool, bool) -> uint64_t { return 768ull << 20; };  // real session adds 768 MiB post-open
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    4096 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.joint_fit = "on";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 256;
+      eo.kv_method = "exact";
+      eo.kv_ram = int64_t(1536ull << 20);  // 1.5 GiB -> pg_left ~ 1.25 GiB (positive 32-bit int if passed as max_ctx!)
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      Engine e_post;
+      std::string err;
+      const bool ok = e_post.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && kept < 4 && g_open_calls == 2,
+            "post-open joint-fit passes pg_left as host_pageable_budget (not max_ctx) and reopens at fewer experts "
+            "(kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+  }
 }
 
 int run_process(const std::string& exe, const std::vector<std::string>& args) {
@@ -3370,6 +3679,58 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
               std::to_string(g_open_calls) + ", remaining_oom " + std::to_string(g_lower_oom_after_trim) + ", ctx " +
               std::to_string(e.options().max_ctx) + ", toks " + std::to_string(out.size()) + "): " + err);
   }
+  // [B5] In-place reclaim under a warm Linux >= 7.0 driver pool (24 GiB pinnable, 200 MiB pageable): unmapped
+  // session bytes (160 MiB checkpoints) + 128 MiB pageable offload component must be bounded by pageable room (200 MiB),
+  // stopping at 5 experts (3072 ctx) instead of leaking the 24 GiB warm pool to step to 4 experts.
+  {
+    const os::ScopedHostMemoryForTest reclaim_warm([] {
+      os::HostMemory m;
+      m.host_total = 64ull << 30;
+      m.host_available = 31ull << 30;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = 45ull << 30;
+      m.cgroup_kernel = 24ull << 30;
+      m.cgroup_kernel_reclaimable = 23ull << 30;
+      m.cgroup_available = 328ull << 20;  // 328 - 128(ram_reserve) = 200 MiB pageable room
+      m.cgroup_non_file_available = m.cgroup_available;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.total = m.cgroup_limit;
+      m.available = m.cgroup_available;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;        // 32 MiB pinned + 32 MiB pageable per offloaded expert
+    g_session_host_bytes = 96ull << 20;  // unmapped host checkpoints (96 MiB): 5 exp needs 96+96=192<=200, 4 exp needs 128+96=224>200
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;   // 2048 = 36 MiB, 3072 = 52 MiB, 4096 = 68 MiB
+    g_est_session_less = 44ull << 20;
+    g_extra_fn = [](int kept, bool, bool) -> uint64_t { return kept >= 6 ? 0 : (18ull << 20); };
+    g_free_vram = (362ull << 20) + reserve;
+    delegated.set_expert_residency = hook_set_residency;
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    eo.kv_ram = int64_t(1ull << 30);
+    eo.ram_reserve = 128ull << 20;
+    eo.plan_switch = "off";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.set_expert_residency = nullptr;
+    check(loaded && g_open_calls == 1 && g_residency_calls == 1 && int(g_used_experts) - 1 == 5 &&
+              e.options().max_ctx == 3072,
+          "in-place reclaim under warm driver pool enforces pageable ceiling for unmapped bytes (opens " +
+              std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", experts " +
+              std::to_string(int(g_used_experts) - 1) + ", ctx " + std::to_string(e.options().max_ctx) + "): " + err);
+  }
 }
 
 #if defined(_MSC_VER)
@@ -3607,6 +3968,314 @@ void test_host_keep_engine_path(const std::string& model) {
     check(e4.host_room() == expected_room,
           "8 GiB tight-host Engine::load() computes exact host_room (" + std::to_string(e4.host_room() >> 20) +
               " MiB == " + std::to_string(expected_room >> 20) + " MiB)");
+  }
+
+  // 6a. Sliding-window + host-tierable model (Inkling-2-Mini NVFP4 shape) under tight host RAM:
+  // Bounded SWA ring growth below the sliding window (window=4096, 160 KiB/tok) must NOT falsely classify the model as
+  // gpu_only_kv at --ctx 4096 and fast-fail before open() while --ctx 32768 loads. Both 4K and 32K must load and
+  // produce identical tokens.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    const os::ScopedHostMemoryForTest tight_host([] {
+      os::HostMemory m;
+      m.total = m.host_total = 32ull << 30;
+      // Before open(): 6400 MiB allows 4 offloaded experts (6 GiB), rejects 5 (7.5 GiB).
+      // Once open() runs (simulating OS reclaim during model read), 8192 MiB allows 5 offloaded experts.
+      m.available = m.host_available = g_open_calls > 0 ? (8192ull << 20) : (6400ull << 20);
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    auto setup_swa = [&](int ctx, bool gpu_only, uint64_t est_more, uint64_t free_extra) {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_pinned_only_offload = g_est_runtime = g_strata = true;
+      g_gpu_only_kv = gpu_only;
+      g_model_experts = 8;
+      g_target_bytes = 5ull << 30;
+      g_expert_bytes = 1536ull << 20;  // 1.5 GiB/expert; 4 resident = 6 GiB -> 11 GiB weights, 6 GiB offloaded
+      g_ws_per_row = 256ull << 10;     // 256 rows = 64 MiB
+      g_window_kv_row_bytes = 160ull << 10;
+      g_swa_window = 4096;             // 640 MiB bounded SWA ring at >= 4096
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 32ull << 10;
+      g_seq_fixed_bytes = g_est_session = 64ull << 20;
+      g_est_oracle_per_tok = 4;
+      g_est_session_more = est_more;
+      g_allocator_experts = 4;
+      g_total_vram = 16ull << 30;
+      g_free_vram = reserve + (11ull << 30) + free_extra;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = ctx;
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      return eo;
+    };
+    std::vector<int32_t> toks_4k, toks_32k;
+    for (const int ctx : {4096, 32768}) {
+      // Pre-open estimate needs 11 GiB + 64(fixed) + 640(SWA) + 128(est_more) + 64(ws) = 11 GiB + 896 MiB > 11 GiB + 832 MiB,
+      // triggering fit_before_open's gpu_only_kv check; actual open() needs only 11 GiB + 768 MiB <= 11 GiB + 832 MiB.
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(model, setup_swa(ctx, /*gpu_only=*/false, 128ull << 20, 832ull << 20), &err);
+      check(loaded && g_open_calls >= 1,
+            "SWA + host-tierable model does not falsely fast-fail as gpu_only_kv at ctx=" + std::to_string(ctx) +
+                " (opens=" + std::to_string(g_open_calls) + "): " + err);
+      if (loaded) {
+        if (ctx == 4096)
+          toks_4k = tokens(e);
+        else
+          toks_32k = tokens(e);
+      }
+    }
+    check(!toks_4k.empty() && toks_4k == toks_32k,
+          "SWA + host-tierable model produces identical tokens at 4K and 32K");
+
+    // 6b. True GPU-only K/V model with SWA layers STILL detects gpu_only_kv and fast-fails before open() at 4K & 32K.
+    for (const int ctx : {4096, 32768}) {
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(model, setup_swa(ctx, /*gpu_only=*/true, 0, 750ull << 20), &err);
+      check(!loaded && g_open_calls == 0 && err.find("Not enough VRAM") != std::string::npos,
+            "true GPU-only K/V SWA model still fast-fails before open() at ctx=" + std::to_string(ctx) +
+                " (opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+  }
+
+  // 6c. Linux >= 7.0 warm NVIDIA driver pool inside a memory-limited cgroup v2 under desktop pressure:
+  // cgroup_available is only 6 GiB while cgroup_pinnable_available is 24 GiB (18 GiB idle driver pool reusable in place
+  // by cuMemCreate(HOST)). Pinned mapped-expert offloads (9 GiB) must load across 4K, 32K, 128K, and --ctx max in 1 open
+  // with byte-identical tokens to unpressured baseline, while pageable-only offloads (9 GiB) must still be capped by
+  // cgroup_available (~6 GiB) so they cannot OOM-kill the container.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    auto make_nvfp4_opts = [&](int ctx, bool ctx_max, bool pageable_layers) {
+      reset_hooks();
+      g_est_runtime = g_strata = true;
+      if (pageable_layers) {
+        g_layer_caps = true;
+        g_expert_caps = g_mapped_experts = g_pinned_only_offload = false;
+      } else {
+        g_expert_caps = g_mapped_experts = g_pinned_only_offload = true;
+        g_layer_caps = false;
+      }
+      g_model_experts = 8;
+      g_target_bytes = 6ull << 30;
+      g_expert_bytes = 1536ull << 20;  // 8 x 1.5 GiB = 12 GiB; 2 resident = 3 GiB -> 9 GiB weights, 9 GiB offloaded
+      g_ws_per_row = 256ull << 10;
+      g_window_kv_row_bytes = 160ull << 10;
+      g_swa_window = 4096;
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 24ull << 10;
+      g_seq_fixed_bytes = g_est_session = 64ull << 20;
+      g_est_oracle_per_tok = 4;
+      g_total_vram = 16ull << 30;
+      // 11.2 GiB free after reserve: fits 2 resident experts (9 GiB) + 640 MiB SWA + 64 MiB fixed + 256 MiB ws,
+      // cannot fit 3 experts (10.5 GiB weights leaves only 700 MiB < 768 MiB). Requires 6 experts (9 GiB) in host RAM.
+      g_free_vram = reserve + (10ull << 30) + (256ull << 20);
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = ctx;
+      eo.ctx_given = true;
+      eo.ctx_max = ctx_max;
+      eo.kv_method = "exact";
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      return eo;
+    };
+
+    // Unpressured baseline tokens for Gate 4 comparison.
+    std::vector<int32_t> base_toks;
+    {
+      Engine eb;
+      std::string err;
+      check(eb.load(model, make_nvfp4_opts(4096, false, false), &err), "warm-pool baseline load: " + err);
+      base_toks = tokens(eb);
+    }
+
+    const os::ScopedHostMemoryForTest linux7_warm_pool([] {
+      os::HostMemory m;
+      m.host_total = 64ull << 30;
+      m.host_available = 31ull << 30;
+      m.cma_free = 300ull << 20;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = 45ull << 30;
+      m.cgroup_current = 39ull << 30;
+      m.cgroup_anon = 20ull << 30;
+      m.cgroup_kernel = (18ull << 30) + (512ull << 20);
+      m.cgroup_kernel_reclaimable = 18ull << 30;
+      m.cgroup_available = 6ull << 30;
+      m.cgroup_non_file_available = 6ull << 30;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.total = m.cgroup_limit;
+      m.available = m.cgroup_available;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+
+    struct CtxCase {
+      const char* label;
+      int ctx;
+      bool ctx_max;
+    };
+    const CtxCase cases[] = {{"4K", 4096, false}, {"32K", 32768, false}, {"128K", 131072, false}, {"max", 0, true}};
+    for (const CtxCase& tc : cases) {
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(model, make_nvfp4_opts(tc.ctx, tc.ctx_max, /*pageable_layers=*/false), &err);
+      const auto got = loaded ? tokens(e) : std::vector<int32_t>{};
+      check(loaded && g_open_calls == 1 && !got.empty() && got == base_toks,
+            std::string("Linux 7.0 warm driver pool: pinned offload loads in 1 open with identical tokens at ") +
+                tc.label + " (opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+
+    // Same snapshot, pageable-only offload (9 GiB > 6 GiB cgroup_available): must NOT use the warm driver pool.
+    {
+      Engine ep;
+      std::string err;
+      // Fail open() if more than 3 layers stay on GPU (since 4 layers = 12 GiB > 10.25 GiB VRAM); with 6 GiB pageable
+      // host limit, at most 3 layers (4.5 GiB) can offload, leaving 5 layers on GPU -> must be rejected by host RAM.
+      auto eo = make_nvfp4_opts(4096, false, /*pageable_layers=*/true);
+      g_oom_always = true;  // if pre-open fails to find a valid split and tries to open, open() also refuses
+      const bool loaded = ep.load(model, eo, &err);
+      check(!loaded && int(g_used_layers) - 1 != 2,
+            "Linux 7.0 warm driver pool: pageable-only 9 GiB offload is rejected by cgroup_available (not pool): " +
+                err);
+    }
+
+    // Streamed dense layers (cudaHostAlloc, offload_pinned_bytes with dense_layers > 0 and no mapped experts) must
+    // NOT use the cuMemCreate(HOST) warm driver pool either: 9 GiB streamed layers > 6 GiB cgroup_available -> reject.
+    {
+      Engine es;
+      std::string err;
+      auto eo = make_nvfp4_opts(4096, false, /*pageable_layers=*/true);
+      g_pinned_only_offload = true;  // dense layers report offload_pinned_bytes (cudaHostAlloc), 0 pageable
+      g_oom_always = true;
+      const bool loaded = es.load(model, eo, &err);
+      check(!loaded && int(g_used_layers) - 1 != 2,
+            "Linux 7.0 warm driver pool: streamed dense layers (cudaHostAlloc) 9 GiB rejected by cgroup_available: " +
+                err);
+    }
+
+    // Host K/V, --kv-ram 0, reserve_session, and PrefixCache SnapshotStore under the same Linux 7.0 warm pool:
+    // mapped K/V (cuMemCreate(HOST)) may use the warm pool (~24 GiB), while pageable_kv=on, --kv-ram 0, unmapped
+    // session host bytes, and SnapshotStore (HostBuffer) must all stay within cgroup_available (~6 GiB).
+    auto make_host_kv_opts = [&](int ctx, const char* backend_opts, int64_t kv_ram) {
+      reset_hooks();
+      g_est_runtime = g_strata = true;
+      g_expert_caps = g_layer_caps = g_mapped_experts = g_pinned_only_offload = false;
+      g_target_bytes = 2ull << 30;
+      g_ws_per_row = 256ull << 10;
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 512ull << 10;  // 24K ctx = 12 GiB host KV; 4K ctx = 2 GiB
+      g_seq_fixed_bytes = g_est_session = 64ull << 20;
+      g_total_vram = 16ull << 30;
+      g_free_vram = reserve + (4ull << 30);  // fits 2 GiB weights + fixed + ws; forces host K/V for large ctx
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = ctx;
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.kv_ram = kv_ram;
+      eo.backend_options = backend_opts ? backend_opts : "";
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      return eo;
+    };
+
+    // pageable_kv=on: backend reports host_mapped == 0 in flyx_seq_size, so core bounds host K/V by
+    // host_pageable_budget (~6 GiB) without inspecting backend options: 12 GiB host-KV context is refused,
+    // while a short 4K context loads with host_pageable_room() <= 6 GiB and refuses 10 GiB unmapped sessions.
+    {
+      Engine e_pg_fail;
+      std::string err;
+      const bool ok_12g = e_pg_fail.load(model, make_host_kv_opts(24576, "pageable_kv=on", -1), &err);
+      check(!ok_12g, "Linux 7.0 warm pool: pageable_kv=on refuses 12 GiB host-KV (capped at 6 GiB pageable): " + err);
+
+      Engine e_pg_ok;
+      err.clear();
+      const bool ok_4k = e_pg_ok.load(model, make_host_kv_opts(4096, "pageable_kv=on", -1), &err);
+      check(ok_4k && e_pg_ok.host_pageable_room() <= (6ull << 30),
+            "Linux 7.0 warm pool: pageable_kv=on bounds host_pageable_room <= 6 GiB (pg=" +
+                std::to_string(e_pg_ok.host_pageable_room() >> 20) + " MiB): " + err);
+      if (ok_4k) {
+        plan::SessionPlan big_pg = e_pg_ok.full_session();
+        big_pg.size.device = 0;
+        big_pg.size.host = 10ull << 30;
+        big_pg.size.host_mapped = 0;
+        Lease g0, h0;
+        std::string rerr;
+        check(!e_pg_ok.reserve_session(big_pg, &g0, &h0, &rerr),
+              "Linux 7.0 warm pool: pageable_kv=on refuses 10 GiB unmapped session via host_mapped=0");
+      }
+    }
+
+    // --kv-ram 0: host_room and host_pageable_room must both stay within cgroup_available (<= 6 GiB), not warm pool.
+    {
+      Engine e_zero;
+      std::string err;
+      const bool ok = e_zero.load(model, make_host_kv_opts(2048, "", 0), &err);
+      check(ok && e_zero.host_room() <= (6ull << 30) && e_zero.host_pageable_room() <= (6ull << 30),
+            "Linux 7.0 warm pool: --kv-ram 0 caps host_room & host_pageable_room at <= 6 GiB (room=" +
+                std::to_string(e_zero.host_room() >> 20) + " MiB): " + err);
+    }
+
+    // Default mapped K/V (--kv-ram auto): host_room() uses warm pool (> 16 GiB) so 12 GiB mapped host-KV loads,
+    // while host_pageable_room() stays <= 6 GiB; reserve_session rejects 10 GiB unmapped (checkpoints/HostBuffer)
+    // while accepting 10 GiB mapped; PrefixCache caps SnapshotStore budget at <= host_pageable_room().
+    {
+      Engine e_map;
+      std::string err;
+      const bool ok = e_map.load(model, make_host_kv_opts(24576, "", -1), &err);
+      check(ok && e_map.host_room() > (16ull << 30) && e_map.host_pageable_room() <= (6ull << 30),
+            "Linux 7.0 warm pool: mapped K/V loads 12 GiB with host_room>16 GiB & host_pageable_room<=6 GiB (room=" +
+                std::to_string(e_map.host_room() >> 20) + " MiB, pg=" +
+                std::to_string(e_map.host_pageable_room() >> 20) + " MiB): " + err);
+      if (ok) {
+        plan::SessionPlan unmapped_plan = e_map.full_session();
+        unmapped_plan.size.device = 0;
+        unmapped_plan.size.host = 10ull << 30;
+        unmapped_plan.size.host_mapped = 0;
+        Lease g1, h1;
+        std::string rerr;
+        check(!e_map.reserve_session(unmapped_plan, &g1, &h1, &rerr),
+              "Linux 7.0 warm pool: reserve_session rejects 10 GiB unmapped host plan (> 6 GiB pageable)");
+
+        plan::SessionPlan mapped_plan = e_map.full_session();
+        mapped_plan.size.device = 0;
+        mapped_plan.size.host = 10ull << 30;
+        mapped_plan.size.host_mapped = 10ull << 30;
+        Lease g2, h2;
+        rerr.clear();
+        const bool ok_map = e_map.reserve_session(mapped_plan, &g2, &h2, &rerr);
+        check(ok_map, "Linux 7.0 warm pool: reserve_session accepts 10 GiB mapped host plan (<= 24 GiB pool): " + rerr);
+        if (ok_map) {
+          e_map.release_host_usage(mapped_plan.size.host, mapped_plan.size.host_mapped);
+          g2 = {};
+          h2 = {};
+        }
+
+        SnapshotStore store(20ull << 30);
+        PrefixCache cache(&e_map, 2, &store);
+        PrefixCache::Choice ch{};
+        plan::SessionPlan small_plan = e_map.plan_for_capacity(128);
+        std::string aerr;
+        Session* s = cache.acquire(small_plan, {1, 2, 3, 4}, {}, &ch, &aerr);
+        check(s != nullptr && store.budget() <= e_map.host_pageable_room(),
+              "Linux 7.0 warm pool: PrefixCache caps SnapshotStore budget at <= host_pageable_room (store=" +
+                  std::to_string(store.budget() >> 20) + " MiB, pg=" +
+                  std::to_string(e_map.host_pageable_room() >> 20) + " MiB): " + aerr);
+      }
+    }
   }
 }
 
