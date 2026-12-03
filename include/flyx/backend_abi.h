@@ -46,8 +46,9 @@ extern "C" {
  * ABI 75 (prefill loans): request_boundary
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
  *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
- *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages. */
-#define FLYX_BACKEND_ABI_VERSION 75u
+ *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages.
+ * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto). */
+#define FLYX_BACKEND_ABI_VERSION 76u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1215,7 +1216,9 @@ typedef struct {
    * cpu_brand: the CPU's brand, part of the key of what the backend measures on this machine (NULL: none). */
   const volatile int32_t* cpu_cap;
   const char* cpu_brand;
-  int32_t cpu_quota_milli, cpu_pad;
+  /* ABI 76: round_rows is the expected decode rows per round (0 or 1: plain decoding; >1: a drafter's verify round
+   * rows, e.g. fixed width + 1 or adaptive median checkpoint + 1) so expert_path=auto prices each path at that shape. */
+  int32_t cpu_quota_milli, round_rows;
 } flyx_open_options;
 
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
@@ -1257,10 +1260,12 @@ typedef struct {
    * to): a session whose rounds reach R rows (R >= 1) takes R * gather_row_bytes more.  Zero where no expert is
    * mapped. */
   uint64_t gather_row_bytes;
-  /* ABI 72: the cold-expert path (1 mapped, 2 hybrid, 3 the CPU path; 0: no cold experts or unknown) and the rates
-   * auto chose it by, bytes/s (0: not measured): pinned host-to-device copies and the CPU's cold-expert dots in the
-   * options' order. FLYX_ESTIMATE_COLD_PATH_RESOLVED in cold_pad means cold_path includes placement fallbacks.
-   * Older backends leave cold_pad at zero and can report the configured path even after a fallback. */
+  /* ABI 72: the cold-expert path (1 mapped, 2 hybrid, 3 the CPU path; 0: no cold experts or unknown) and the streaming
+   * reference rates in bytes/s (0: not measured): pinned host-to-device copies (`link_rate`) and streaming CPU
+   * cold-expert dots in the options' order (`cold_dot_rate`). `expert_path=auto` also uses visit-level (1-row/4-row)
+   * and concurrent hybrid rates internally to choose `cold_path`. FLYX_ESTIMATE_COLD_PATH_RESOLVED in cold_pad means
+   * cold_path includes placement fallbacks; older backends leave cold_pad at zero and can report the configured path
+   * even after a fallback. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
   /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
