@@ -6,6 +6,7 @@
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
 //   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
 //   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
 //                       plans: which blocks the kernels take, lower() and running a plan (plan.cpp)
@@ -50,6 +51,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/ple_prefetch.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -1451,7 +1453,8 @@ struct flyx_plan {
   size_t resident_routes = 0; // per row, in fully resident MoE visits of a hybrid round
   std::vector<int> tree_kv;
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
-  bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
+  // flyx_program's: how an adaptive round drafts and stops (FLYX_STOP_NONE: a fixed width); adaptive_graph.cpp.
+  flyx_stop_mode stop_mode = FLYX_STOP_NONE;
   bool adaptive() const { return checkpoints.size() > 1; }
   // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
   // touching the shared ones: in device pieces where the driver maps them (owned_prefill_pieces), else one allocation.
@@ -1505,28 +1508,10 @@ constexpr int kLayerMajorAutoSubs = 3;
 }  // namespace flyx::cuda
 
 struct flyx_seq {
-  static constexpr int kPleBufs = 2;
-  struct PleOp {
-    flyx::backends::PackedRows* store = nullptr;
-    const int* ids = nullptr;
-    uint8_t* packed = nullptr;
-    size_t count = 0;
-    flyx::backends::PackedRows::AsyncBatch* pending = nullptr;
-    std::atomic<bool>* failed = nullptr;
-  };
-  struct PleBuf {
-    int* ids = nullptr;
-    uint8_t *host = nullptr, *device = nullptr;
-    flyx::backends::PackedRows::AsyncBatch pending;
-    cudaEvent_t ready_ev = nullptr;  // recorded on ple_side.st after H2D completes
-    cudaEvent_t free_ev = nullptr;   // recorded on st after ple_decode finishes reading device
-    PleOp ops[flyx::cuda::kPleStage + 1]{};
-  };
-  struct PleStage {
-    PleBuf bufs[kPleBufs]{};
-  };
-  std::vector<PleStage> ple_stages;
-  flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
+  // The rows of the PLE blocks whose table is off the device: a prefill's fetched ahead of the pass, a round's on a
+  // side stream across its first layers (runtime/ple_prefetch.h).  Its buffers are the session's (alloc_state).
+  flyx::cuda::PlePrefetcher ple_prefetch;
+  // A PLE read failed (PlePrefetcher): the rows it fed are not the model's, the state past the host's position unknown.
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
@@ -1648,8 +1633,8 @@ struct flyx_seq {
   flyx_stop_policy* stop_dev = nullptr;   // device copy read by adaptive conditional graph
   flyx::cuda::DevStopState* stop_state = nullptr;
   int stop_slot = 0;
-  // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
-  // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
+  // The driver refused this session's adaptive conditional graph: its rounds no longer stop on the device
+  // (adaptive_graph::can_stop), so the core launches fixed widths in their place (seq_stops_on_device).
   bool stop_graph_failed = false;
   // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
@@ -1810,7 +1795,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
-    if (ple_side.st) cudaStreamSynchronize(ple_side.st);
+    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1822,15 +1807,7 @@ struct flyx_seq {
       if (e) cudaEventDestroy(e);
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
-    for (auto& ps : ple_stages) {
-      for (auto& b : ps.bufs) {
-        b.pending = {};
-        if (b.ready_ev) cudaEventDestroy(b.ready_ev);
-        if (b.free_ev) cudaEventDestroy(b.free_ev);
-      }
-    }
-    ple_stages.clear();
-    flyx::cuda::destroy_side(ple_side);
+    ple_prefetch.release();  // its reads into the session's host buffers end before those are freed
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
@@ -2310,10 +2287,9 @@ struct ResState {
   PagedRowState* paged_rows = nullptr;  // Class 5 zero-copy streaming-arena / fixed-VA bank state (prefill)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
-  const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
-  bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
-  int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
-  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
+  // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
+  // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
+  bool ple_fetch = false;
   // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
@@ -2342,8 +2318,10 @@ struct Pass {
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
-  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width);
-                         // a whole pass of an adaptive plan with it drafts that many (a flat round at a checkpoint)
+  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
+  // An adaptive round's verify branch whose PLE rows off the device its graph's root read before it (adaptive_graph:
+  // PlePrefetcher::fetch_decided): its PLE blocks decode them from the staging slot (decode_preloaded).
+  bool ple_preloaded = false;
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2449,8 +2427,13 @@ int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_
                               flyx_startup_clock_sample_fn record = nullptr, void* clock_context = nullptr);
 std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
+// A round's target pass in two parts around node `split` (adaptive_graph.cpp: the first PLE block whose rows are off
+// the device, read between the parts): the head runs [target_start, split) and leaves *carry as the pass's state stands
+// before node `split` (the pending work a node there would flush, flushed); the tail runs [split, end) from *carry.
+// Head then tail queue the kernels forward_target queues, in its order.
+void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
+void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
 void draft_step_range(const Pass& ps, int start, int end);
-bool sequential_draft(const flyx_plan* p);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);
@@ -2653,6 +2636,8 @@ bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share)
 void sleep_us(int64_t us);
 
 // runtime/runner.cpp
+// A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
+void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
 void sync_stream(flyx_seq* s);
@@ -2667,7 +2652,10 @@ int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
-// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).
+// ABI 122: 1 where s runs adaptive plan p with its stopping on the device (its conditional graph), else 0.
+int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
+// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
+// plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);

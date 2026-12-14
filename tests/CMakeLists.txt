@@ -236,6 +236,8 @@ flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
+flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
+flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 # Only the chooser test needs the retired comparison harness.
 add_library(flyx_test_plan_shadow STATIC core/exec/plan_shadow.cpp)
@@ -299,6 +301,8 @@ flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
 add_test(NAME dtype_quantize COMMAND quantize_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
+add_test(NAME ple_hash COMMAND ple_hash_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -383,6 +387,7 @@ flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
+flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
 flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
@@ -680,6 +685,13 @@ add_test(NAME lookup_memory COMMAND lookup_memory_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
+add_test(NAME confidence_stopper COMMAND confidence_test)
+# How each drafter kind's adaptive rounds stop and their checkpoints, a block drafter's from 0 (no model file).
+add_test(NAME drafter_stop COMMAND drafter_stop_test)
+# A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
+# on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
+add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).

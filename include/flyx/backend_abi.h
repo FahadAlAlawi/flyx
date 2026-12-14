@@ -153,7 +153,15 @@ extern "C" {
 /* ABI 121: flyx_backend_api::prepare_strata_advice (ABI 60) and measure_attention (ABI 73) removed with
  * flyx_strata_request, flyx_strata_report, FLYX_STRATA_WIDTHS, the FLYX_STRATA_DEFAULT/MEASURED/CACHED/PINNED
  * sources and flyx_attention_point: FLYX_STRATA_ADVISE reports the backend's rule alone, nothing measured at load. */
-#define FLYX_BACKEND_ABI_VERSION 121u
+/* ABI 122: flyx_tensor_view::read_batch (appended, with flyx_page_read): several aligned page reads of the shard in
+ * flight at once; FLYX_PLE_HYBRID removed (FLYX_PLE_DISK keeps a row cache of ple_hot_bytes, none at 0);
+ * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0; and
+ * flyx_backend_api::seq_stops_on_device (appended): whether a sequence runs an adaptive round plan with its stopping
+ * on the device, so the core chooses fixed widths itself where it does not (no flat checkpoint is chosen in the
+ * backend any more); flyx_program::stop_mode (flyx_stop_mode, in place of earlier_checkpoints): how an adaptive round
+ * stops, the drafter's word, and a parallel block drafter's first checkpoint may be 0 (a round that verifies none of
+ * its drafts). */
+#define FLYX_BACKEND_ABI_VERSION 122u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -269,6 +277,14 @@ static inline int32_t flyx_block_bytes(int32_t dtype) {
 FLYX_ABI_INLINE uint32_t flyx_encode_cap(int32_t cap) { return cap < 0 ? 0u : (uint32_t)cap + 1u; }
 FLYX_ABI_INLINE int32_t flyx_decode_cap(uint32_t value) { return value ? (int32_t)(value - 1u) : -1; }
 
+/* One aligned page read of flyx_tensor_view::read_batch (ABI 122): offset, dst and bytes multiples of 4096; bytes past
+ * the end of the file read as zeros. */
+typedef struct {
+  uint64_t offset;
+  void* dst;
+  size_t bytes;
+} flyx_page_read;
+
 /* A tensor of the model file (host memory, read-only). */
 typedef struct {
   const char* name;            /* the file's name for it, e.g. "target.L3.attn.q" */
@@ -281,6 +297,9 @@ typedef struct {
   const void* file;
   uint64_t file_offset;          /* base GGUF tensor offset in this shard, unadjusted for sliced views */
   int (*read_at)(const void* file, uint64_t offset, void* dst, size_t bytes);
+  /* ABI 122: optional; reads `count` pages of the same shard with many in flight at once.  Returns zero only after
+   * reading every page; NULL where the shard reads one range at a time (read_at). */
+  int (*read_batch)(const void* file, const flyx_page_read* reqs, size_t count);
 } flyx_tensor_view;
 
 /* ---- The model: weights, state, blocks ----------------------
@@ -1213,6 +1232,15 @@ typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
 
 typedef enum { FLYX_PHASE_PREFILL = 0, FLYX_PHASE_ROUND = 1, FLYX_PHASE_VISION = 2 } flyx_phase;
 
+/* Intra-round adaptive stopping mode (ABI 122, flyx_program::stop_mode): declared by the drafter, not guessed by the
+ * backend from block types. */
+typedef enum {
+  FLYX_STOP_NONE = 0,         /* fixed width (n_checkpoints == 0) */
+  FLYX_STOP_BLOCK = 1,        /* parallel block drafted once, then stop_decide_block picks verify checkpoint (may start at 0) */
+  FLYX_STOP_STEP = 2,         /* sequential step-wise drafting; stopping verifies the checkpoint drafted to (checkpoints >= 1) */
+  FLYX_STOP_STEP_EARLIER = 3, /* sequential with cheap refinement steps; stopping may verify any earlier checkpoint up to drafted */
+} flyx_stop_mode;
+
 typedef struct {
   int32_t phase;                /* flyx_phase */
   int32_t width;                /* round: drafts verified per round (0 = plain decode) */
@@ -1220,14 +1248,16 @@ typedef struct {
   int32_t n_nodes;
   const flyx_node* nodes;
   /* Optional intra-round stopping checkpoints (ABI 41; 0 = fixed width): n_checkpoints sorted verify widths
-   * w_0 < ... < w_{n-1} == width.  Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
+   * 0 <= w_0 < ... < w_{n-1} == width.  Only FLYX_STOP_BLOCK may start at checkpoints[0] == 0 (its block is drafted
+   * before the stop, which may then verify none of it); FLYX_STOP_STEP and FLYX_STOP_STEP_EARLIER require w_0 >= 1.
+   * Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
   int32_t n_checkpoints;
   const int32_t* checkpoints;
-  /* With checkpoints (ABI 47): nonzero where a round that stops drafting may verify any checkpoint up to the one it
-   * drafted to, the one that pays by the stop policy.  The policy's costs are whole rounds', draft steps and verify
-   * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
-   * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
-  int32_t earlier_checkpoints;
+  /* With checkpoints: how the round stops (flyx_stop_mode, ABI 122), the drafter's word (interfaces/model.h:
+   * stop_mode).  The policy's costs are whole rounds', draft steps and verify rows, and a stop has paid its steps: an
+   * earlier checkpoint than the one drafted to (FLYX_STOP_STEP_EARLIER) is priced right only where a step costs little
+   * beside a verify row. */
+  int32_t stop_mode; /* flyx_stop_mode (ABI 122) */
   /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them). 0: a pass-by-pass or auto plan borrows the load's buffers,
@@ -1523,7 +1553,8 @@ typedef enum {
 } flyx_draft_weights;
 
 typedef enum {
-  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
+  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
+  FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
 } flyx_ple_placement;
 
 /* ABI 84: reads of the model file's bytes for open() (flyx_open_options::file_reads), from the disk past the file
@@ -1967,6 +1998,10 @@ typedef struct {
   /* ABI 112: 1 = the plan returns to the decode layout after this pass (the backend may preload it); 0 = no preload
    * (another pass follows, or a timing probe). Independent of whether the pass samples. */
   int32_t return_to_decode;
+  /* ABI 122: up to ngram - 1 tokens immediately preceding tokens[0] when pos > 0, in chronological
+   * order (prev_tokens[n_prev_tokens - 1] is position pos - 1). NULL / 0 at pos == 0 or unknown. */
+  const int32_t* prev_tokens;
+  int32_t n_prev_tokens;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
@@ -2780,6 +2815,14 @@ typedef struct flyx_backend_api {
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
   /* A read-only snapshot. end = 0 skips the projection. */
   int (*kv_pool_usage)(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
+  /* ABI 122: required, read-only, pure host (no device work, allocation or synchronization).  1 where sequence `s`
+   * runs adaptive round plan `plan` (flyx_program::n_checkpoints > 1) with its stopping decided on the device now: the
+   * round drafts and verifies only up to the checkpoint its flyx_stop_policy picks as the drafts come.  0 otherwise
+   * (no such plan, a NULL argument, a backend without adaptive plans, or a sequence whose rounds cannot stop on its
+   * device: no graphs, host calls in the round's bodies, a capture the driver refused); the answer may change between
+   * rounds of one sequence.  An adaptive round launched where it is 0 runs whole: it drafts and verifies its widest
+   * checkpoint (the output is the same; its cost is the widest's), so the core launches fixed widths there. */
+  int (*seq_stops_on_device)(const flyx_seq* s, const flyx_plan* plan);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
