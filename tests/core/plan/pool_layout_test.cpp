@@ -318,6 +318,125 @@ void promotions() {
   check(!pulls[7].promote_in_place, "an object the decode does not keep resident is not promoted");
 }
 
+void incremental_update_and_prefill_slots() {
+  // 1. Same-size & cross-size Inkling-2-Mini hole-closing update_pool_layout: 24 coda (8.07 MiB) + 80 core (4.27 MiB).
+  const uint64_t coda_nb = 8460288;
+  const uint64_t core_nb = 4478976;
+  ResourceManifest m;
+  std::vector<int> c, k;
+  for (int i = 0; i < 24; ++i)
+    c.push_back(add(m, "c" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, 23, coda_nb, uint32_t(i)));
+  for (int i = 0; i < 90; ++i)
+    k.push_back(add(m, "k" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, 0, core_nb, uint32_t(i)));
+  const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 4 * kMiB, 0, true);
+
+  PoolLayoutRequest r1;
+  for (int i = 0; i < 24; ++i) r1.objects.push_back(c[size_t(i)]);
+  for (int i = 0; i < 80; ++i) r1.objects.push_back(k[size_t(i)]);
+  r1.objects.push_back(kv);
+  const PoolLayout l1 = plan::build_pool_layout(m, r1);
+  check(l1.valid && plan::validate_pool_layout(m, l1).empty() && l1.fixed_objects == std::vector<int>({kv}),
+        "initial Inkling-style layout valid and keeps kv fixed");
+
+  // Evict 4 non-adjacent coda + 2 core, add 8 core -> hole closing keeps >= 90% unchanged untouched without growing.
+  PoolLayoutRequest r2;
+  for (int i = 0; i < 24; ++i)
+    if (i != 1 && i != 5 && i != 9 && i != 13) r2.objects.push_back(c[size_t(i)]);
+  for (int i = 0; i < 88; ++i)
+    if (i != 3 && i != 25) r2.objects.push_back(k[size_t(i)]);
+  r2.objects.push_back(kv);
+  const uint64_t gran = 2 * kMiB;
+  const uint64_t ceil1 = ((l1.end_bytes + gran - 1) / gran) * gran;
+  const PoolLayout l2 = plan::update_pool_layout(m, r2, &l1, ceil1);
+  check(l2.valid && plan::validate_pool_layout(m, l2).empty() && l2.end_bytes <= ceil1,
+        "incremental update fits within existing mapped ceiling");
+  int unchanged = 0, stayed = 0;
+  for (const auto& s : l2.slots) {
+    if (const auto* old = l1.find(s.object_id)) {
+      ++unchanged;
+      if (old->offset == s.offset) ++stayed;
+    }
+  }
+  check(unchanged == 98 && (unchanged - stayed) <= 8,
+        "hole-closing update relocates O(delta) slots (<= 8 of 98 unchanged)");
+
+  // 2. build_prefill_resident_slots keeps persistent state fixed and high-zone decode weights in-place.
+  const ResourceManifest m10 = ten_slots();
+  PoolLayoutRequest dreq;
+  dreq.objects = all_ids(m10);
+  const PoolLayout dec = plan::build_pool_layout(m10, dreq);
+  PoolLayoutRequest preq;
+  preq.objects = {slot_object(dec, 0), slot_object(dec, 7 * kMiB)};  // 0 is clobbered, 7 MiB survives above 5 MiB
+  const PoolLayout pf = plan::build_prefill_resident_slots(m10, preq, 5 * kMiB, &dec);
+  check(pf.valid && plan::validate_pool_layout(m10, pf).empty(), "prefill resident layout valid");
+  const auto* s7 = pf.find(slot_object(dec, 7 * kMiB));
+  const auto* s0 = pf.find(slot_object(dec, 0));
+  check(s7 && s7->offset == 7 * kMiB && s0 && s0->offset >= 5 * kMiB,
+        "high-zone weight stays in-place at 7 MiB and clobbered weight packs >= arena_bytes (5 MiB)");
+
+  // 3. Displaced large head weight on a short prompt must respect `ceiling_bytes` by sliding only the low prefix
+  //    into interior retired holes instead of appending past the decode ceiling.
+  ResourceManifest mh;
+  const int hd = add(mh, "head", ObjectKind::head_weights, OwnerKind::model, 0, 16 * kMiB);
+  std::vector<int> ex;
+  for (int i = 0; i < 64; ++i)
+    ex.push_back(add(mh, "e" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, i / 8, 2 * kMiB, uint32_t(i)));
+  PoolLayoutRequest rd;
+  rd.objects.push_back(hd);
+  for (int id : ex) rd.objects.push_back(id);
+  const PoolLayout dec_h = plan::build_pool_layout(mh, rd);
+  check(dec_h.valid && dec_h.end_bytes == (16 + 128) * kMiB, "head+experts decode layout ends at 144 MiB");
+
+  // Short prompt arena = 4 MiB (< head 16 MiB), retires 4 experts (8 MiB) -> plenty of room <= 144 MiB.
+  PoolLayoutRequest rp;
+  rp.objects.push_back(hd);
+  for (int i = 0; i < 64; ++i)
+    if (i != 10 && i != 20 && i != 30 && i != 40) rp.objects.push_back(ex[size_t(i)]);
+  const PoolLayout pf_h = plan::build_prefill_resident_slots(mh, rp, 4 * kMiB, &dec_h, dec_h.end_bytes);
+  check(pf_h.valid && plan::validate_pool_layout(mh, pf_h).empty() && pf_h.end_bytes <= dec_h.end_bytes,
+        "displaced head on short prompt stays <= decode ceiling");
+  int stayed_h = 0;
+  for (int i = 0; i < 64; ++i) {
+    if (i == 10 || i == 20 || i == 30 || i == 40) continue;
+    const auto* a = dec_h.find(ex[size_t(i)]);
+    const auto* b = pf_h.find(ex[size_t(i)]);
+    if (a && b && a->offset == b->offset) ++stayed_h;
+  }
+  check(stayed_h >= 55, "low-prefix slide keeps almost all decode experts in-place (>= 55 of 60)");
+
+  // 4. Short prompt with drafter + head behind floor and zero retired experts (sub-expert sliver at soft ceiling):
+  //    stepping up by <= 4 MiB under hard_ceiling_bytes must avoid a full dense repack and keep nearly all experts
+  //    at their decode offsets.
+  ResourceManifest md;
+  const int dr = add(md, "drafter", ObjectKind::drafter_weights, OwnerKind::model, 0, 12 * kMiB);
+  const int hd2 = add(md, "head2", ObjectKind::head_weights, OwnerKind::model, 0, 24 * kMiB);
+  std::vector<int> ex2;
+  for (int i = 0; i < 80; ++i)
+    ex2.push_back(
+        add(md, "ex" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, i / 8, 2 * kMiB, uint32_t(i)));
+  PoolLayoutRequest rdd;
+  rdd.objects.push_back(dr);
+  rdd.objects.push_back(hd2);
+  for (int id : ex2) rdd.objects.push_back(id);
+  const PoolLayout dec_d = plan::build_pool_layout(md, rdd);
+  check(dec_d.valid && dec_d.end_bytes == (12 + 24 + 160) * kMiB, "drafter+head+experts decode ends at 196 MiB");
+
+  // Arena = 5 MiB (not a multiple of 2 MiB expert size!) with 0 retired experts -> exact soft_ceil = 202 MiB has a
+  // 1 MiB front sliver after drafter+head, while hard_ceil = 220 MiB allows a +2 MiB bounded slide.
+  const uint64_t soft_d = 202 * kMiB;
+  const uint64_t hard_d = 220 * kMiB;
+  const PoolLayout pf_d = plan::build_prefill_resident_slots(md, rdd, 5 * kMiB, &dec_d, soft_d, hard_d);
+  check(pf_d.valid && plan::validate_pool_layout(md, pf_d).empty() && pf_d.end_bytes <= soft_d + 4 * kMiB,
+        "drafter+head sliver slide stays within soft_ceil + 4 MiB");
+  int stayed_d = 0;
+  for (int id : ex2) {
+    const auto* a = dec_d.find(id);
+    const auto* b = pf_d.find(id);
+    if (a && b && a->offset == b->offset) ++stayed_d;
+  }
+  check(stayed_d >= 75, "drafter+head bounded slide keeps >= 75 of 80 decode experts in-place");
+}
+
 }  // namespace
 
 int main() {
@@ -327,5 +446,6 @@ int main() {
   dual_copy_watermark();
   clobbers();
   promotions();
+  incremental_update_and_prefill_slots();
   return test::finish("pool_layout_test");
 }

@@ -177,6 +177,9 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   const bool pack_workspace = options.include_workspace && ((options.object_kind_mask & kWorkspaceClassBit) != 0u);
   plan.include_workspace = pack_workspace;
   plan.include_lent = options.include_lent;
+  const uint64_t carried_prefix = align_up(options.carried_prefill_bytes, options.alignment_bytes);
+  plan.carried_prefill_bytes = carried_prefix;
+  plan.peak_transient_bytes = carried_prefix;
   const int n_steps = int(walk.steps.size());
   if (emit) {
     plan.step_pull_copies.resize(size_t(n_steps));
@@ -306,7 +309,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         plan.peak_streamed_bytes = st_b;
         plan.peak_streamed_step = s;
       }
-      const uint64_t tr_b = st_b + (pack_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
+      const uint64_t tr_b = carried_prefix + st_b + (pack_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
       if (tr_b > plan.peak_transient_bytes || plan.peak_transient_step < 0) {
         plan.peak_transient_bytes = tr_b;
         plan.peak_transient_step = s;
@@ -479,16 +482,27 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     // smaller arena. Long-lived row_result bands packed first form flat shelves at low offsets so single-step
     // [s, s] workspaces drop cleanly atop each step's ceiling without cross-step height fragmentation; when
     // workspaces dominate without long shelves, largest-first wins.
-    auto pack_order = [&](bool duration_primary, bool avoid_wb_overlap, uint64_t cap_end,
-                          std::vector<uint64_t>* out_offsets, size_t* out_wb_overlaps) -> uint64_t {
-      std::vector<int> order(blocks.size());
-      std::iota(order.begin(), order.end(), 0);
+    // pack_mode: 0 = size-first, 1 = duration-first, 2 = reverse-step (release_step desc, propagates pinned suffix parity).
+    auto pack_order = [&](const std::vector<AllocationBlock>& pack_blocks,
+                          const std::vector<std::pair<int, uint64_t>>& pinned, int pack_mode,
+                          bool avoid_wb_overlap, uint64_t cap_end, std::vector<uint64_t>* out_offsets,
+                          size_t* out_wb_overlaps) -> uint64_t {
+      std::vector<uint8_t> is_pinned(pack_blocks.size(), 0);
+      for (const auto& [pid, _] : pinned) is_pinned[size_t(pid)] = 1;
+      std::vector<int> order;
+      order.reserve(pack_blocks.size() - pinned.size());
+      for (size_t i = 0; i < pack_blocks.size(); ++i) {
+        if (!is_pinned[i]) order.push_back(int(i));
+      }
       std::sort(order.begin(), order.end(), [&](int a, int b) {
-        const auto& ba = blocks[size_t(a)];
-        const auto& bb = blocks[size_t(b)];
+        const auto& ba = pack_blocks[size_t(a)];
+        const auto& bb = pack_blocks[size_t(b)];
         const int dur_a = ba.release_step - ba.first_live_step;
         const int dur_b = bb.release_step - bb.first_live_step;
-        if (duration_primary) {
+        if (pack_mode == 2) {
+          if (ba.release_step != bb.release_step) return ba.release_step > bb.release_step;
+          if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
+        } else if (pack_mode == 1) {
           if (dur_a != dur_b) return dur_a > dur_b;
           if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
         } else {
@@ -499,26 +513,50 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         return ba.block_id < bb.block_id;
       });
 
-      out_offsets->assign(blocks.size(), 0);
+      out_offsets->assign(pack_blocks.size(), 0);
       // Step-indexed overlap lookup (bit-identical to scanning all placed blocks, O(active/step) instead of O(B^2)):
       // short-span blocks live in `short_at_step[L..R]`, long-span blocks live in `long_placed`.
       constexpr int kShortSpanMax = 64;
       std::vector<std::vector<int>> short_at_step(size_t(std::max(n_steps, 0)));
       std::vector<int> long_placed;
+      std::vector<int> effective_release(pack_blocks.size(), 0);
+      for (size_t i = 0; i < pack_blocks.size(); ++i) effective_release[i] = pack_blocks[i].release_step;
       std::vector<std::vector<int>> starts_at_step;
       std::vector<std::vector<int>> wb_releases_at_step;
       if ((avoid_wb_overlap || out_wb_overlaps) && n_steps > 0) {
         starts_at_step.resize(size_t(n_steps));
         if (avoid_wb_overlap) wb_releases_at_step.resize(size_t(n_steps));
       }
-      std::vector<uint32_t> seen(blocks.size(), 0);
+      uint64_t end_max = 0;
+      // Place promoted pinned blocks first at their fixed decode slots with occupancy extended through n_steps - 1 so
+      // no later step's pull, allocate, or workspace overwrites them before the pass finishes.
+      for (const auto& [bid, fixed_off] : pinned) {
+        const AllocationBlock& blk = pack_blocks[size_t(bid)];
+        (*out_offsets)[size_t(bid)] = fixed_off;
+        end_max = std::max(end_max, fixed_off + blk.total_bytes);
+        const int s_lo = std::max(0, blk.first_live_step);
+        const int s_hi = n_steps - 1;
+        effective_release[size_t(bid)] = s_hi;
+        if (s_lo <= s_hi) {
+          if (s_hi - s_lo <= kShortSpanMax) {
+            for (int s = s_lo; s <= s_hi; ++s) short_at_step[size_t(s)].push_back(bid);
+          } else {
+            long_placed.push_back(bid);
+          }
+        }
+        if ((avoid_wb_overlap || out_wb_overlaps) && n_steps > 0 && blk.first_live_step >= 0 &&
+            blk.first_live_step < n_steps) {
+          starts_at_step[size_t(blk.first_live_step)].push_back(bid);
+        }
+      }
+
+      std::vector<uint32_t> seen(pack_blocks.size(), 0);
       uint32_t stamp = 0;
 
       std::vector<std::pair<uint64_t, uint64_t>> occupied;
       std::vector<std::pair<uint64_t, uint64_t>> occupied_wb;
-      uint64_t end_max = 0;
       for (int bid : order) {
-        const AllocationBlock& blk = blocks[size_t(bid)];
+        const AllocationBlock& blk = pack_blocks[size_t(bid)];
         occupied.clear();
         if (avoid_wb_overlap) occupied_wb.clear();
         ++stamp;
@@ -530,13 +568,13 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
           if (seen[size_t(pid)] == stamp) return;
           seen[size_t(pid)] = stamp;
           const uint64_t off = (*out_offsets)[size_t(pid)];
-          const uint64_t end = off + blocks[size_t(pid)].total_bytes;
+          const uint64_t end = off + pack_blocks[size_t(pid)].total_bytes;
           occupied.push_back({off, end});
           if (avoid_wb_overlap) occupied_wb.push_back({off, end});
         };
         for (int pid : long_placed) {
-          const AllocationBlock& other = blocks[size_t(pid)];
-          if (other.first_live_step <= blk.release_step && blk.first_live_step <= other.release_step) {
+          const AllocationBlock& other = pack_blocks[size_t(pid)];
+          if (other.first_live_step <= blk.release_step && blk.first_live_step <= effective_release[size_t(pid)]) {
             add_live(pid);
           }
         }
@@ -553,7 +591,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
             if (seen[size_t(pid)] == stamp) return;
             seen[size_t(pid)] = stamp;
             const uint64_t off = (*out_offsets)[size_t(pid)];
-            occupied_wb.push_back({off, off + blocks[size_t(pid)].total_bytes});
+            occupied_wb.push_back({off, off + pack_blocks[size_t(pid)].total_bytes});
           };
           if (blk.has_write_back && blk.release_step + 1 >= 0 && blk.release_step + 1 < n_steps) {
             for (int pid : starts_at_step[size_t(blk.release_step + 1)]) add_wb(pid);
@@ -593,15 +631,15 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       }
       if (out_wb_overlaps) {
         size_t ovs = 0;
-        for (size_t i = 0; i < blocks.size(); ++i) {
-          if (!blocks[i].has_write_back) continue;
-          const int next_s = blocks[i].release_step + 1;
+        for (size_t i = 0; i < pack_blocks.size(); ++i) {
+          if (!pack_blocks[i].has_write_back) continue;
+          const int next_s = pack_blocks[i].release_step + 1;
           if (next_s < 0 || next_s >= n_steps) continue;
           const uint64_t a0 = (*out_offsets)[i];
-          const uint64_t a1 = a0 + blocks[i].total_bytes;
+          const uint64_t a1 = a0 + pack_blocks[i].total_bytes;
           for (int j : starts_at_step[size_t(next_s)]) {
             const uint64_t b0 = (*out_offsets)[size_t(j)];
-            const uint64_t b1 = b0 + blocks[size_t(j)].total_bytes;
+            const uint64_t b1 = b0 + pack_blocks[size_t(j)].total_bytes;
             if (a0 < b1 && b0 < a1) ++ovs;
           }
         }
@@ -610,15 +648,18 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       return end_max;
     };
 
+    const std::vector<std::pair<int, uint64_t>> no_pinned;
     std::vector<uint64_t> off_size, off_dur;
     size_t wb_ov_size = 0, wb_ov_dur = 0;
     size_t* wb_ptr_size = options.optimize_wb_overlap ? &wb_ov_size : nullptr;
     size_t* wb_ptr_dur = options.optimize_wb_overlap ? &wb_ov_dur : nullptr;
-    const uint64_t end_size = pack_order(/*duration_primary=*/false, /*avoid_wb_overlap=*/false, 0, &off_size, wb_ptr_size);
-    const uint64_t end_dur = pack_order(/*duration_primary=*/true, /*avoid_wb_overlap=*/false, 0, &off_dur, wb_ptr_dur);
+    const uint64_t end_size =
+        pack_order(blocks, no_pinned, /*pack_mode=*/0, /*avoid_wb_overlap=*/false, 0, &off_size, wb_ptr_size);
+    const uint64_t end_dur =
+        pack_order(blocks, no_pinned, /*pack_mode=*/1, /*avoid_wb_overlap=*/false, 0, &off_dur, wb_ptr_dur);
     const uint64_t cap_end = std::min(end_size, end_dur);
     if (!emit && !options.optimize_wb_overlap) {
-      plan.arena_bytes = align_up(cap_end, align);
+      plan.arena_bytes = carried_prefix + align_up(cap_end, align);
       return plan;
     }
     std::vector<uint64_t> best_off = (end_dur < end_size) ? std::move(off_dur) : std::move(off_size);
@@ -628,10 +669,11 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     // Zero-growth write-back anti-overlap refinement: re-pack within the exact same cap_end to eliminate
     // compute_stream_ -> wb_done_ stalls on steps with slack inside the pre-mapped arena.
     if (options.optimize_wb_overlap && best_wb_ov > 0) {
-      for (bool dur_primary : {true, false}) {
+      for (int mode : {1, 0}) {
         std::vector<uint64_t> cand_off;
         size_t cand_ov = 0;
-        const uint64_t cand_end = pack_order(dur_primary, /*avoid_wb_overlap=*/true, cap_end, &cand_off, &cand_ov);
+        const uint64_t cand_end =
+            pack_order(blocks, no_pinned, mode, /*avoid_wb_overlap=*/true, cap_end, &cand_off, &cand_ov);
         if (cand_end <= cap_end && (cand_ov < best_wb_ov || (cand_ov == best_wb_ov && cand_end < max_end))) {
           best_off = std::move(cand_off);
           best_wb_ov = cand_ov;
@@ -639,10 +681,174 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         }
       }
     }
+
+    // Zero-growth in-place promotion refinement: pin the largest suffix of late-step decode-resident pulls at their
+    // exact decode slot S.offset (with occupancy held through n_steps - 1) without growing arena_bytes past cap_end.
+    if (emit && options.decode_layout && options.decode_layout->valid && !options.decode_layout->slots.empty() &&
+        n_steps > 0) {
+      std::vector<int> last_rel(m.objects.size(), -1);
+      for (const StreamLifetime& lt : plan.lifetimes) {
+        if (lt.object >= 0 && size_t(lt.object) < last_rel.size()) {
+          last_rel[size_t(lt.object)] = std::max(last_rel[size_t(lt.object)], lt.release_step);
+        }
+      }
+      std::unordered_map<int, const PoolSlotLayout*> dec_slot;
+      dec_slot.reserve(options.decode_layout->slots.size());
+      for (const PoolSlotLayout& s : options.decode_layout->slots) dec_slot.emplace(s.object_id, &s);
+
+      struct PromCand {
+        int lid = -1;
+        int first_live_step = 0;
+        uint64_t rel_offset = 0;  // relative to carried_prefix
+      };
+      std::vector<PromCand> cands;
+      for (const AllocationBlock& blk : blocks) {
+        if (blk.workspace_step >= 0 || blk.sparse || !blk.from_pull || blk.lifetime_ids.empty()) continue;
+        for (int lid : blk.lifetime_ids) {
+          const StreamLifetime& lt = plan.lifetimes[size_t(lid)];
+          if (!lt.from_pull || lt.slice != 0 || lt.piece_offset != 0 || lt.bytes == 0 ||
+              lt.bytes != m.objects[size_t(lt.object)].bytes || lt.release_step != last_rel[size_t(lt.object)]) {
+            continue;
+          }
+          const auto sit = dec_slot.find(lt.object);
+          if (sit == dec_slot.end()) continue;
+          const PoolSlotLayout& s = *sit->second;
+          if (s.bytes != lt.bytes || s.offset < carried_prefix) continue;
+          const uint64_t rel = s.offset - carried_prefix;
+          if ((rel % align) != 0 || rel + s.bytes > cap_end) continue;
+          cands.push_back({lid, lt.first_live_step, rel});
+        }
+      }
+      std::sort(cands.begin(), cands.end(), [](const PromCand& a, const PromCand& b) {
+        if (a.first_live_step != b.first_live_step) return a.first_live_step > b.first_live_step;
+        if (a.rel_offset != b.rel_offset) return a.rel_offset < b.rel_offset;
+        return a.lid < b.lid;
+      });
+      if (!cands.empty()) {
+        auto try_promote = [&](size_t k, std::vector<AllocationBlock>* out_blks, std::vector<uint64_t>* out_offs,
+                               uint64_t* out_end) -> bool {
+          std::unordered_map<int, uint64_t> prom_off;
+          prom_off.reserve(k);
+          for (size_t i = 0; i < k; ++i) prom_off.emplace(cands[i].lid, cands[i].rel_offset);
+
+          std::vector<AllocationBlock> trial_blocks;
+          trial_blocks.reserve(blocks.size() + k);
+          std::vector<std::pair<int, uint64_t>> pinned_vec;
+          pinned_vec.reserve(k);
+
+          for (const AllocationBlock& blk : blocks) {
+            bool any_prom = false;
+            for (int lid : blk.lifetime_ids) {
+              if (prom_off.count(lid) != 0) {
+                any_prom = true;
+                break;
+              }
+            }
+            if (!any_prom) {
+              AllocationBlock copy = blk;
+              copy.block_id = int(trial_blocks.size());
+              trial_blocks.push_back(std::move(copy));
+              continue;
+            }
+            // Split coalesced block into maximal unpromoted contiguous runs (keeping slab adjacency) and standalone
+            // pinned blocks for each promoted lifetime.
+            size_t i = 0;
+            while (i < blk.lifetime_ids.size()) {
+              const int lid = blk.lifetime_ids[i];
+              if (const auto pit = prom_off.find(lid); pit != prom_off.end()) {
+                const StreamLifetime& lt = plan.lifetimes[size_t(lid)];
+                AllocationBlock pblk;
+                pblk.block_id = int(trial_blocks.size());
+                pblk.acquire_step = lt.acquire_step;
+                pblk.first_live_step = lt.first_live_step;
+                pblk.release_step = lt.release_step;
+                pblk.from_pull = true;
+                pblk.has_write_back = lifetime_has_wb[size_t(lid)] != 0;
+                pblk.total_bytes = lt.bytes;
+                pblk.lifetime_ids.push_back(lid);
+                pinned_vec.push_back({pblk.block_id, pit->second});
+                trial_blocks.push_back(std::move(pblk));
+                ++i;
+              } else {
+                AllocationBlock run;
+                run.block_id = int(trial_blocks.size());
+                const StreamLifetime& first_lt = plan.lifetimes[size_t(lid)];
+                run.acquire_step = first_lt.acquire_step;
+                run.first_live_step = first_lt.first_live_step;
+                run.release_step = first_lt.release_step;
+                run.from_pull = first_lt.from_pull;
+                while (i < blk.lifetime_ids.size() && prom_off.count(blk.lifetime_ids[i]) == 0) {
+                  const int rlid = blk.lifetime_ids[i];
+                  const StreamLifetime& rlt = plan.lifetimes[size_t(rlid)];
+                  run.lifetime_ids.push_back(rlid);
+                  run.total_bytes += rlt.bytes;
+                  run.acquire_step = std::min(run.acquire_step, rlt.acquire_step);
+                  run.first_live_step = std::min(run.first_live_step, rlt.first_live_step);
+                  run.from_pull = run.from_pull && rlt.from_pull;
+                  run.has_write_back = run.has_write_back || (lifetime_has_wb[size_t(rlid)] != 0);
+                  ++i;
+                }
+                trial_blocks.push_back(std::move(run));
+              }
+            }
+          }
+
+          uint64_t best_cand_end = UINT64_MAX;
+          size_t best_cand_ov = SIZE_MAX;
+          std::vector<uint64_t> best_cand_off;
+          for (int mode : {2, 1, 0}) {
+            std::vector<uint64_t> cand_off;
+            size_t cand_ov = 0;
+            size_t* ov_ptr = options.optimize_wb_overlap ? &cand_ov : nullptr;
+            const uint64_t cand_end = pack_order(trial_blocks, pinned_vec, mode, options.optimize_wb_overlap,
+                                                 cap_end, &cand_off, ov_ptr);
+            if (cand_end <= cap_end && (!options.optimize_wb_overlap || cand_ov <= best_wb_ov)) {
+              if (cand_ov < best_cand_ov || (cand_ov == best_cand_ov && cand_end < best_cand_end)) {
+                best_cand_end = cand_end;
+                best_cand_ov = cand_ov;
+                best_cand_off = std::move(cand_off);
+              }
+            }
+          }
+          if (best_cand_end > cap_end) return false;
+          *out_blks = std::move(trial_blocks);
+          *out_offs = std::move(best_cand_off);
+          *out_end = best_cand_end;
+          return true;
+        };
+
+        size_t lo = 0, hi = cands.size();
+        std::vector<AllocationBlock> prom_blocks;
+        std::vector<uint64_t> prom_off;
+        uint64_t prom_end = max_end;
+        while (lo < hi) {
+          const size_t mid = lo + (hi - lo + 1) / 2;
+          std::vector<AllocationBlock> cand_blks;
+          std::vector<uint64_t> cand_offs;
+          uint64_t cand_end = 0;
+          if (try_promote(mid, &cand_blks, &cand_offs, &cand_end)) {
+            lo = mid;
+            prom_blocks = std::move(cand_blks);
+            prom_off = std::move(cand_offs);
+            prom_end = cand_end;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (lo > 0) {
+          blocks = std::move(prom_blocks);
+          best_off = std::move(prom_off);
+          max_end = prom_end;
+        }
+      }
+    }
     for (size_t i = 0; i < blocks.size(); ++i) blocks[i].arena_offset = best_off[i];
   }
 
-  plan.arena_bytes = align_up(max_end, align);
+  if (carried_prefix > 0) {
+    for (AllocationBlock& blk : blocks) blk.arena_offset += carried_prefix;
+  }
+  plan.arena_bytes = carried_prefix + align_up(max_end, align);
   if (!emit) return plan;
 
   // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
@@ -741,6 +947,12 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   if (!walk.valid) return fail("walk marked invalid");
   if (wp.keep.size() != m.objects.size()) return fail("WalkPlan::keep mismatch");
   if (!is_power_of_two(plan.alignment_bytes)) return fail("alignment_bytes is not a power of two");
+  if (plan.carried_prefill_bytes % plan.alignment_bytes != 0)
+    return fail("carried_prefill_bytes is not aligned to alignment_bytes");
+  if (plan.arena_bytes < plan.carried_prefill_bytes) {
+    return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < carried_prefill_bytes (" +
+                std::to_string(plan.carried_prefill_bytes) + ")");
+  }
   if (plan.arena_bytes < plan.peak_streamed_bytes) {
     return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < peak_streamed_bytes (" +
                 std::to_string(plan.peak_streamed_bytes) + ")");
@@ -768,6 +980,10 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     if (lt.first_live_step < 0 || lt.release_step < lt.first_live_step || lt.release_step >= n_steps) {
       return fail("lifetime step range out of bounds on object " + m.objects[size_t(lt.object)].name);
     }
+    if (lt.arena_offset < plan.carried_prefill_bytes) {
+      return fail("lifetime offset overlaps carried_prefill_bytes prefix on object " +
+                  m.objects[size_t(lt.object)].name);
+    }
     if (lt.arena_offset > plan.arena_bytes || lt.bytes > plan.arena_bytes - lt.arena_offset) {
       return fail("lifetime range exceeds arena_bytes on object " + m.objects[size_t(lt.object)].name);
     }
@@ -793,6 +1009,8 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
       if (ws_off == ~uint64_t(0)) return fail("step " + std::to_string(s) + " missing workspace arena offset");
       if (ws_off % plan.alignment_bytes != 0)
         return fail("step " + std::to_string(s) + " workspace arena offset is not aligned");
+      if (ws_off < plan.carried_prefill_bytes)
+        return fail("step " + std::to_string(s) + " workspace arena offset overlaps carried_prefill_bytes prefix");
       if (ws_off > plan.arena_bytes || ws_b > plan.arena_bytes - ws_off)
         return fail("step " + std::to_string(s) + " workspace range exceeds arena_bytes");
       step_sum[size_t(s)] += ws_b;

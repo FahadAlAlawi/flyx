@@ -146,6 +146,7 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   StepLists out;
   out.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
   out.stage_ahead = src.stage_ahead;
+  out.carried_prefill_bytes = src.carried_prefill_bytes;
   out.workspace_object = (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
   filter(src.pull_before_first, &out.pull_before_first);
   filter(src.stage_before_first, &out.stage_before_first);
@@ -233,6 +234,7 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
       pass_rows_(a.pass_rows_),
       active_(a.active_),
       release_on_exit_(release_on_exit),
+      return_to_decode_(return_to_decode),
       active_lists_(std::move(a.lists_)),
       preflight_(std::move(a.preflight_)) {
   if (!active_ || !m_ || !m_->paged) return;
@@ -287,7 +289,7 @@ PagedPassScope::~PagedPassScope() {
         m_->paged->executor().abort_pass();
       } else {
         try {
-          m_->paged->executor().finish_pass();
+          m_->paged->executor().finish_pass(return_to_decode_);
         } catch (const std::exception& e) {
           // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
           // destructor cannot propagate that, so surface it on stderr before aborting the remnants.
