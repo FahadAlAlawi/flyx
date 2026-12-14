@@ -99,6 +99,22 @@ if text:
     check(own[0].startswith("{0, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and own[1:] == defaults,
           "the exact-width exception precedes all defaults in their original order")
 
+# Keep the architecture fallback, including its own type exceptions, after an exact-shape override.
+child = 'sku = "c"\ninherit = "b"\n[rules]\nblocks_round = [' + override + ', { inherit = true }]\n'
+text, err = generate({"a": OWN, "b": INHERITS, "c": child})
+check(text is not None, "an exact round override through an intermediate SKU", err)
+if text:
+    rows = entries(text, "kBlocksRound")
+    parent = [r.replace("{0,", "{2,", 1) for r in rows if r.startswith("{0,")]
+    own = [r for r in rows if r.startswith("{2,")]
+    check(own[0].startswith("{2, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and own[1:] == parent,
+          "every other shape keeps the parent table in order")
+for invalid in [child.replace('inherit = "b"', ''), child.replace("inherit = true", "inherit = false"),
+                child.replace(override, '{ rows = [1, 1], columns = 1, ahead = 0 }'),
+                child.replace('inherit = "b"', 'inherit = "c"')]:
+    _, err = generate({"a": OWN, "b": INHERITS, "c": invalid})
+    check(err is not None, "reject ambiguous or missing inherited round rules", invalid)
+
 FLASH = """
 [[flash_gqa]]
 fp8 = true
@@ -1032,6 +1048,10 @@ if text is not None:
     rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
     check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
+    sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
+    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] ==
+          [r.replace(f"{{{sid_5090},", f"{{{sid_5060},", 1) for r in rtx5090_gqa],
+          "RTX 5060's round overrides preserve the architecture's long-window attention choices")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
     check(len(do_5070) == 48 and len(do_all) == 48,

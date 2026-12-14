@@ -237,12 +237,15 @@ flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
-flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp)
+# Only the historical chooser and record tests need the retired comparison harness.
+add_library(flyx_test_plan_shadow STATIC core/exec/plan_shadow.cpp)
+target_link_libraries(flyx_test_plan_shadow PRIVATE flyx_core)
+flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp flyx_test_plan_shadow)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
+flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp flyx_test_plan_shadow)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
 flyx_add_unit_test(expert_touch_test core/plan/expert_touch_test.cpp)
@@ -494,11 +497,6 @@ flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-
 add_dependencies(generation_test flyx-cpu_ref)
 flyx_add_unit_test(elastic_load_test core/exec/elastic_load_test.cpp flyx-test-host-kv)
 add_dependencies(elastic_load_test flyx-cpu_ref)
-# Its main runner is one function whose blocks MSVC gives each its own stack slots (about 870 KB, an Engine in
-# most): a load called from it overran Windows' 1 MB default stack (0xC00000FD), where Linux gives 8 MB; 8 MB here too.
-if(MSVC)
-  target_link_options(elastic_load_test PRIVATE /STACK:8388608)
-endif()
 flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-host-kv)
 add_dependencies(speed_copies_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
@@ -862,6 +860,7 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
+flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
