@@ -11,6 +11,7 @@
 
 #include "core/exec/plan_shadow.h"
 #include "core/os/env.h"
+#include "core/plan/layout_generator.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/residency_fitter.h"
@@ -106,21 +107,20 @@ int main() {
     r.present = true;
     r.picked_plan.attempted = true;
     r.picked_plan.picked = true;
-    r.picked_plan.plan.experts_per_layer = 4;
-    r.picked_plan.plan.rows_per_pass = 256;
+    r.picked_plan.plan = plan::make_uniform_plan(1, true, 4, 256);
     r.picked_plan.total_ms = 60.0;
     r.picked_plan.move_out_ms = 5.0;
     r.picked_plan.pass_ms = 50.0;
     r.picked_plan.move_back_ms = 5.0;
     r.picked_plan.runner_up_hi = 70.0;
     r.picked_plan.runner_up_lo = 65.0;
-    r.picked_plan.seams.table = plan::PlanTable::implementation_name();
+    r.picked_plan.seams.prices = plan::PlanPrices::implementation_name();
     r.picked_plan.seams.choose = plan::choose_implementation_name();
     for (const bool compact : {false, true}) {
       const std::string j = plan_record_json(r, compact);
       check(j.find("\"picked_plan\"") != std::string::npos, "picked plan emits its key");
       check(j.find("\"picked\":true") != std::string::npos, "picked flag true");
-      check(j.find("\"experts_per_layer\":4") != std::string::npos, "picked plan carries experts");
+      check(j.find("\"min_resident_experts\":4") != std::string::npos, "picked plan carries experts");
       check(j.find("\"rows_per_pass\":256") != std::string::npos, "picked plan carries width");
       check(j.find("\"total_ms\":60") != std::string::npos, "picked plan carries total");
       check(j.find("\"move_out_ms\":5") != std::string::npos, "picked plan carries move out");
@@ -128,11 +128,11 @@ int main() {
       check(j.find("\"move_back_ms\":5") != std::string::npos, "picked plan carries move back");
       check(j.find("\"runner_up_hi\":70") != std::string::npos, "picked plan carries runner-up hi");
       check(j.find("\"runner_up_lo\":65") != std::string::npos, "picked plan carries runner-up lo");
-      check(j.find("cells_plus_bisection") != std::string::npos, "picked plan carries table seam name");
+      check(j.find("compiled_programs_with_certified_runs") != std::string::npos, "picked plan carries prices seam name");
       check(j.find("lowest_total_price") != std::string::npos, "picked plan carries choose seam name");
     }
     const std::string text = plan_record_text(r);
-    check(text.find("picked E4/R256") != std::string::npos, "picked plan text names the plan");
+    check(text.find("picked L1/1/E4/R256") != std::string::npos, "picked plan text names the plan");
     check(text.find("whole 60") != std::string::npos, "picked plan text carries the total");
     PlanRecord s;
     s.present = true;
@@ -514,140 +514,33 @@ int main() {
     base_snap.model = &stub_model;
     base_snap.workspace_bytes = budget.workspace.bytes();
 
-    EnvGuard new_planner_guard(env::kUseNewPlanner, "1");
-
-    // (a) Borrow returned before request end: borrowed wall never binds to normal; unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case a)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      check(b.ok && b.shadow_version == 7, "begin captures generation 7 (case a)");
-      b.prefill_borrowed = true;
-      b.pass_timings = {{borrowed_id, 0, 256, 10.0, 7}};
-      ps.advance_shadow_version();
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 0, 1, 0, 0.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects borrowed/returned request as unavailable");
-    }
-
-    // (b) Generation changes mid-capture inside PlanShadow::end() -> invalid -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case b)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      g_fake.ps = &ps;
-      g_fake.bump_in_memory = true;
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end detects mid-capture generation change as unavailable");
-    }
-
-    // (c) Aggregate prefill_ms without bound b.pass_timings (negative control).
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case c)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings.clear();
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end never attaches aggregate prefill_ms when pass_timings is empty");
-    }
-
-    // (d) Bound non-borrowed pass timed at timing time with matching id/pos/rows & unchanged generation.
-    // The stub model supplies no LayerWork and the shadow holds no measured
-    // SpeedTable samples, so no L3 quote can price: the request publishes
-    // unavailable (never a fabricated rank). The snapshot
-    // path still runs, so the placement source reports estimated.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case d)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end without measurements publishes unavailable");
-      check(r.planner_comparison.placement_source == "estimated",
-            "unmeasured end still reports the estimated placement source");
-      check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
-    }
-
-    // (e) Generation changes DURING L2 quote (inside api.seq_size) -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case e)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      g_fake.ps = &ps;
-      g_fake.bump_in_seq_size = true;
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
-                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump during L2 seq_size as unavailable");
-    }
-
-    // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case f)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      ps.run_before_saving_for_test([&]() { ps.advance_shadow_version(); });
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
-                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump between ranking and publication as unavailable");
-      check(!r.picked_plan.attempted && !r.picked_plan.picked && r.picked_plan.refusal.empty() &&
-                r.measured_time_diff.empty(),
-            "generation bump clears picked_plan alongside measured_time_diff");
-    }
-
-    // (g) Monotonic set_shadow_snapshot: a delayed older generation never
-    // rolls the shadow generation backwards after a bump.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case g)");
-      ps.set_shadow_snapshot(base_snap);
-      check(ps.shadow_version() == 7, "snapshot installs generation 7");
-      ps.advance_shadow_version();
-      check(ps.shadow_version() == 8, "bump advances to generation 8");
-      ps.set_shadow_snapshot(base_snap);  // delayed gen-7 snapshot
-      check(ps.shadow_version() == 8, "delayed gen-7 snapshot never rolls generation 8 backwards");
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.shadow_version = 7;  // a request bound before the bump
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "stale gen-7 request after gen-8 bump publishes unavailable");
+    // An old environment setting must not resurrect the retired comparison or attach
+    // borrowed timings to the next normal request. The ordinary record still exists.
+    for (const char* setting : {"", "1"}) {
+      EnvGuard guard(env::kUseNewPlanner, *setting ? setting : nullptr);
+      for (bool borrowed : {false, true}) {
+        g_fake = {};
+        PlanShadow ps;
+        check(ps.init(ls), "initialize the shadow record fixture");
+        ps.set_shadow_snapshot(base_snap);
+        auto b = ps.begin(&api, fake_bm, 0, 256, 0);
+        check(b.ok && b.shadow_version == 7, "begin captures generation 7");
+        b.prefill_borrowed = borrowed;
+        b.pass_timings = {{borrowed ? borrowed_id : normal_id, 0, 256, 10.0, 7}};
+        if (borrowed) {
+          ps.advance_shadow_version();
+          ps.set_shadow_snapshot(base_snap);
+          check(ps.shadow_version() == 8, "a delayed snapshot cannot roll generation 8 back");
+        }
+        const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
+        check(r.present && !r.planner_comparison.active && !r.planner_comparison.agrees.has_value() &&
+                  r.planner_comparison.new_choice.empty() && !r.picked_plan.attempted && r.measured_time_diff.empty(),
+              "no legacy comparison or pick for either generation");
+        const auto json = plan_record_json(r, false);
+        check(json.find("\"planner_comparison\"") == std::string::npos &&
+                  json.find("\"picked_plan\"") == std::string::npos,
+              "an inactive comparison and pick are omitted from the wire record");
+      }
     }
 
     // (h) Producer-level pinned room (ABI 89): finite zero vs uncapped vs unknown.
@@ -1573,10 +1466,10 @@ int main() {
             "Finding 4: PlanShadow publishes has_full_width_sample=false in JSON and text without Engine accessors");
       check(rec_obs.picked_plan.attempted && !rec_obs.picked_plan.picked && !rec_obs.picked_plan.refusal.empty() &&
                 rec_obs.picked_plan.refusal.find("start_candidate_id") == std::string::npos &&
-                std::string(rec_obs.picked_plan.seams.candidate_source) ==
-                    plan::CandidateSource::implementation_name() &&
+                std::string(rec_obs.picked_plan.seams.layout_generator) ==
+                    plan::LayoutGenerator::implementation_name() &&
                 plan_record_json(rec_obs, false).find("\"picked_plan\"") != std::string::npos,
-            "PlanShadow::end binds start_candidate_id through CandidateSource and logs refusal/seams (refusal=" +
+            "PlanShadow::end binds start_candidate_id through LayoutGenerator and logs refusal/seams (refusal=" +
                 rec_obs.picked_plan.refusal + ")");
     }
 
@@ -1597,10 +1490,8 @@ int main() {
         check(baked_lite.start_candidate_id.has_value() && !baked_lite.start_candidate_id->empty() &&
                   baked_lite.end_candidate_id == baked_lite.start_candidate_id,
               "make_load_shadow_baked_state binds exact start_candidate_id and end_candidate_id");
-        std::string enum_err;
-        const auto unit_cands = plan::CandidateSource::enumerate(baked_lite, load_tbl, &enum_err);
-        check(!unit_cands.empty() && unit_cands[0].outward_quote.valid() && unit_cands[0].return_quote.valid(),
-              "engine load-shadow CandidateSource::enumerate yields bound unit candidates (" + enum_err + ")");
+        check(!load_q->candidates.empty() && load_q->candidates[0].rows_per_pass == obs_snap.rows_per_pass,
+              "engine load-shadow L2 stay quote carries bound width");
       }
     }
 
@@ -1661,12 +1552,10 @@ int main() {
         if (q_p && !q_p->candidates.empty()) {
           plan::BakedState bk_p = make_load_shadow_baked_state(snap_primary, req_p, *q_p, 2);
           bk_p.layer_static[0].kv_bytes_per_pos = 64.0;
-          std::string eerr;
-          const auto cands_p = plan::CandidateSource::enumerate(bk_p, tbl_p, &eerr);
-          check(!cands_p.empty() && !cands_p[0].write_kv_to_host && !cands_p[0].has_host_kv_copy,
-                "primary host-KV split with pinned kv_part cell (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy (" +
-                    eerr + ")");
-          if (!cands_p.empty()) {
+          check(!bk_p.layer_static[0].write_kv_to_host && !bk_p.layer_static[0].has_host_kv_copy,
+                "primary host-KV split with pinned kv_part cell (hosted_copies=0) does NOT set write_kv_to_host or has_host_kv_copy");
+          {
+            plan::OffloadPlan plan_p = plan::make_uniform_plan(1, true, 0, 2);
             interfaces::LayerWorkInput probe_in;
             probe_in.layer_index = 0;
             probe_in.placement.gpu_kv_positions = 10;
@@ -1722,7 +1611,7 @@ int main() {
             // Verify resolved layer input & exact split: 64 B GPU kv_writeback + 64 B host kv_writeback_host!
             std::vector<std::vector<interfaces::LayerWork>> built_p;
             const std::array<plan::PassShape, 1> pass1 = {plan::PassShape{9, 2}};
-            check(pricer_p.build_passes_work(cands_p[0].plan, pass1, &cands_p[0], built_p) && !built_p.empty() &&
+            check(pricer_p.build_passes_work(plan_p, pass1, nullptr, built_p) && !built_p.empty() &&
                       !built_p[0].empty(),
                   "primary split PassPricer builds real LayerWork");
             double gpu_wb_b = 0.0, host_wb_b = 0.0;
@@ -1732,7 +1621,7 @@ int main() {
                 if (st.stage_id == "kv_writeback_host") host_wb_b += st.bytes;
               }
             }
-            const plan::PricedTime pt_p = pricer_p.passes_time(cands_p[0].plan, pass1, nullptr, &cands_p[0]);
+            const plan::PricedTime pt_p = pricer_p.passes_time(plan_p, pass1, nullptr, nullptr);
             // GPU kv_writeback (10 ms) + host D2H kv_writeback_host (64 ms) overlap after attn_gpu -> 64.0 ms!
             check(std::fabs(gpu_wb_b - 64.0) <= 1e-9 && std::fabs(host_wb_b - 64.0) <= 1e-9 && pt_p.ok &&
                       std::fabs(pt_p.ms - 64.0) < 1e-3,
@@ -1782,14 +1671,8 @@ int main() {
                     bk_c.layer_static[0].host_kv_copy_bytes_per_pos == 16.0,
                 "make_load_shadow_baked_state propagates has_host_kv_copy and host_kv_copy_bytes_per_pos=16.0");
           bk_c.layer_static[0].kv_bytes_per_pos = 64.0;
-          std::string eerr;
-          const auto cands_c = plan::CandidateSource::enumerate(bk_c, tbl_c, &eerr);
-          check(!cands_c.empty() && cands_c[0].has_host_kv_copy && !cands_c[0].layer_overlays.empty() &&
-                    cands_c[0].layer_overlays[0].has_host_kv_copy &&
-                    cands_c[0].layer_overlays[0].host_kv_copy_bytes_per_pos == 16.0,
-                "CandidateSource propagates hosted copy existence + 16 B/pos width from L2 quote (" + eerr + ")");
-
-          if (!cands_c.empty()) {
+          {
+            const plan::OffloadPlan plan_c = plan::make_uniform_plan(1, true, 0, 1);
             interfaces::LayerWorkInput probe_in;
             probe_in.layer_index = 0;
             probe_in.placement.gpu_kv_positions = 10;
@@ -1839,7 +1722,7 @@ int main() {
 
             plan::PassPricer pricer_c(bk_c, sp, plan::BatchKind::single, real_layer_fn, 1);
             std::vector<plan::PassShape> passes2 = {{0, 1}, {1, 1}};
-            const plan::PricedTime pt = pricer_c.passes_time(cands_c[0].plan, passes2, nullptr, &cands_c[0]);
+            const plan::PricedTime pt = pricer_c.passes_time(plan_c, passes2, nullptr, nullptr);
             check(pt.ok && std::fabs(pt.ms - 45.0) < 1e-3,
                   "end-to-end shadow hosted-copy 2-pass pricing bills BOTH primary GPU + 16 B host copy AND waits on 22 ms host producer (ms=" +
                       std::to_string(pt.ms) + ", err=" + pt.missing + ")");

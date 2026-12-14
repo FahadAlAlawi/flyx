@@ -28,8 +28,10 @@ using flyx::test::check;
 
 namespace {
 
-// Both sizings lay their buffers out alike; the slack covers a VMM granule of rounding in either.
+// Both sizings lay their buffers out alike; the slack covers a VMM granule of rounding per slab
+// (one slab for a session; two independently rounded slabs — carried + paged transient workspace — for prefill).
 constexpr int64_t kSlack = 2ll << 20;
+constexpr int64_t kPrefillSlack = 4ll << 20;
 
 int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
 
@@ -39,7 +41,8 @@ std::string mib(int64_t bytes) {
   return s;
 }
 
-// The workspace the model holds once a prefill plan of `rows` rows is lowered (its buffers only grow).
+// The peak prefill workspace for `rows` rows once lowered: persistent carried buffers (mi.workspace,
+// which also carries any QSA staging slab) plus on-demand paged transient workspace when Class 1 is paged.
 int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows, const std::string& at) {
   flyx_node node{FLYX_NODE_COMMIT, 0, 0};
   flyx_program prog{FLYX_PHASE_PREFILL, 0, rows, 1, &node};
@@ -51,6 +54,18 @@ int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows
   api->plan_free(plan);
   flyx_memory_info mi{};
   check(api->memory(bm, &mi) == 0, at + ": memory");
+  if (api->prefill_workspace_budget && api->prefill_carried_workspace) {
+    flyx_prefill_workspace ws{};
+    flyx_program pbp = prog;
+    pbp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    uint64_t carried = 0, carried_per_row = 0;
+    if (api->prefill_workspace_budget(bm, rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &ws) == 0 &&
+        api->prefill_carried_workspace(bm, &pbp, &carried, &carried_per_row) == 0 && ws.workspace_bytes > 0) {
+      const uint64_t extra_held = mi.workspace > carried ? (mi.workspace - carried) : 0;
+      const uint64_t peak = ws.workspace_bytes + extra_held;
+      return int64_t(std::max<uint64_t>(mi.workspace, peak));
+    }
+  }
   return int64_t(mi.workspace);
 }
 
@@ -63,7 +78,8 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   oo.kv_fp8 = fp8;
   oo.lock_auto_from = lock > 0;
   oo.auto_from = lock;
-  oo.options = options;
+  const std::string skeleton = std::string("paged_skeleton=1,") + options;
+  oo.options = skeleton.c_str();
   const std::string at = name + (experts >= 0 ? " at " + std::to_string(experts) + " experts" : std::string()) +
                          " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
                          (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") +
@@ -78,15 +94,48 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   if (est.window_kv_bytes_per_position) *windowed = true;
 
   flyx_bmodel* bm = nullptr;
+  // Only the estimate takes a hypothetical split. Skeleton opens have no residency cap.
+  oo.gpu_experts_plus_one = 0;
   if (api->open(&desc, &oo, &bm) != 0) return check(false, at + ": open: " + api->last_error());
+  // When the backend quotes a global linear upper envelope over [1, w_max] (to bound every pass width up to
+  // w_max without under-quoting), a convex buffer like max(R * attn_state, part_span) forces any linear upper
+  // bound at intermediate widths (512, 1024) to sit at or above the chord from 256 to w_max. Measure the opened
+  // model's own chord endpoints so the test still catches any drift > kPrefillSlack without demanding an
+  // impossible line below a convex chord.
+  int64_t chord_lo = -1, chord_hi = -1;
+  int chord_w_max = 0;
+  if (api->prefill_workspace_budget && api->prefill_carried_workspace) {
+    flyx_backend_abilities ab{};
+    const int cap = (api->backend_abilities && api->backend_abilities(bm, &ab) == 0 && ab.prefill_launch_rows > 0)
+                        ? ab.prefill_launch_rows
+                        : 16384;
+    chord_w_max = std::min(cap, std::max(4096, ctx));
+    flyx_prefill_workspace ws_lo{}, ws_hi{};
+    if (chord_w_max > 256 &&
+        api->prefill_workspace_budget(bm, 256, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &ws_lo) == 0 &&
+        api->prefill_workspace_budget(bm, chord_w_max, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &ws_hi) == 0) {
+      chord_lo = int64_t(ws_lo.workspace_bytes);
+      chord_hi = int64_t(ws_hi.workspace_bytes);
+    }
+  }
   const flyx_seq_layout least{ctx, 0, lock > 0 ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX, FLYX_STRATA_INHERIT};
+  int64_t extra_256 = 0;
   for (int rows : {256, 512, 1024}) {
     const std::string passes = at + ", passes of " + std::to_string(rows) + " rows";
     const int64_t took = prefill_workspace(api, bm, rows, at);
     if (took < 0) break;
+    if (rows == 256 && chord_lo >= 0 && took > chord_lo) extra_256 = took - chord_lo;
     const int64_t want = int64_t(est.prefill_fixed_bytes + uint64_t(rows) * est.prefill_row_bytes);
-    check(abs64(took - want) <= kSlack, passes + ": the prefill buffers estimated " + mib(want) + ", the workspace " +
-                                            mib(took) + " (" + mib(want - took) + ")");
+    const int64_t prefill_slack = api->prefill_carried_workspace ? kPrefillSlack : kSlack;
+    int64_t convex_ref = took;
+    if (chord_lo >= 0 && chord_hi > chord_lo && chord_w_max > 256 && rows > 256 && rows < chord_w_max) {
+      const double frac = double(rows - 256) / double(chord_w_max - 256);
+      const int64_t chord_at = chord_lo + extra_256 + int64_t(frac * double(chord_hi - chord_lo));
+      if (chord_at > convex_ref) convex_ref = chord_at;
+    }
+    check(want + kSlack >= took && want <= convex_ref + prefill_slack,
+          passes + ": the prefill buffers estimated " + mib(want) + ", the workspace " + mib(took) + " (" +
+              mib(want - took) + ")");
     flyx_seq_size size{};
     if (api->seq_size(bm, &least, &size) != 0) {
       check(false, passes + ": seq_size: " + api->last_error());
@@ -97,10 +146,8 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
           passes + ": the session estimated " + mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
               mib(session - int64_t(size.device)) + ")");
   }
-  // Mapped experts: once a round of FLYX_MAX_ROWS rows is lowered (prompt lookup's widest), each session keeps the
-  // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.  Freeing the round
-  // plan drops its round-graph room (which varies by compute capability and is measured after open, not estimated)
-  // while the model retains the lowered round width for gather buffers.
+  // The hypothetical split prices gathers. The unplaced skeleton has no cold groups and
+  // owns no gather buffers. Only a live round graph adds private storage here.
   if (experts >= 0 && lookup) {
     check(est.gather_row_bytes > 0, at + ": the split maps experts: the estimate sizes the gather buffers (" +
                                         std::to_string(est.gather_row_bytes) + " bytes a row)");
@@ -117,8 +164,7 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
       if (api->seq_size(bm, &least, &size) != 0) {
         check(false, at + ": seq_size after freeing the round: " + api->last_error());
       } else {
-        const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes) +
-                                int64_t(FLYX_MAX_ROWS) * int64_t(est.gather_row_bytes);
+        const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes);
         check(abs64(session - int64_t(size.device)) <= kSlack,
               at + ": beside a round of " + std::to_string(FLYX_MAX_ROWS) + " rows, the session estimated " +
                   mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +

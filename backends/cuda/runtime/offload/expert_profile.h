@@ -5,8 +5,11 @@
 
 #include "flyx/backend_abi.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -48,5 +51,49 @@ bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprin
                           std::vector<ProfileLayer>* increments) noexcept;
 // Monotonically incremented after every successful merge_expert_profile() in this process.
 uint64_t expert_profile_generation() noexcept;
+
+// One layer's planner distribution from the profile (flyx_backend_api::expert_prior_scores): its file counts `local`
+// plus `prior` times prior_weight (the placement's own blend; prior empty: local alone), normalized over the layer's
+// experts.  Empty where local holds no route (the caller keeps its own seed) or prior's size is not local's.
+std::vector<double> profile_planner_scores(std::span<const uint64_t> local, std::span<const uint16_t> prior,
+                                           uint64_t prior_weight);
+// A request window's decode routes by expert from a cumulative device counter read at its start (base) and end (cur):
+// cur - base where the counter grew, 0 where it went back (a reset or a wrap is never counted, nor counted twice).
+// Returns the window's routes; false sizes leave out untouched and return 0.
+uint64_t decode_window_routes(std::span<const uint32_t> base, std::span<const uint32_t> cur, std::vector<uint64_t>* out);
+
+// Per-model decode expert routing profile for the unified paged path: fingerprints the model's MoE layers at skeleton
+// open, loads the machine's v2 profile blended with model priors for the planner (expert_prior_scores), and merges
+// request-window decode route increments back to disk (paged::profile_request_boundary).  Pure host C++; no device.
+class DecodeExpertProfile {
+ public:
+  static constexpr uint64_t kPriorWeight = 2;
+
+  void describe_layer(bool enabled, const std::string& profile_option, bool verbose, bool log_router, int gate,
+                      int down, size_t n_experts, const std::array<const flyx_tensor_view*, 4>& views,
+                      const flyx_tensor_view* up_view, const uint16_t* expert_prior);
+  void load_profile();
+  bool profile_scores(std::pair<int, int> weights, double* out, size_t n) const;
+  bool profile_recording() const { return enabled_ && !folder_.empty(); }
+  bool add_profile_routes(std::pair<int, int> weights, std::span<const uint64_t> routes);
+  bool flush_profile();
+
+ private:
+  struct LayerState {
+    std::vector<uint64_t> unsaved;
+    std::vector<uint16_t> prior;
+    std::vector<double> profile_blend;
+    uint64_t profile_local = 0;
+    explicit LayerState(size_t n = 0) : unsaved(n, 0) {}
+  };
+
+  mutable std::mutex mutex_;
+  std::mutex save_mu_;
+  std::map<std::pair<int, int>, LayerState> layers_;
+  std::filesystem::path folder_;
+  uint64_t fingerprint_ = kFingerprintSeed;
+  bool enabled_ = false;
+  bool verbose_ = false;
+};
 
 }  // namespace flyx::cuda

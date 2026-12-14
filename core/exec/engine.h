@@ -3,6 +3,7 @@
 // and device memory account).  Sessions are core/session/session.h.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -12,10 +13,21 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/execution_loop.h"
+#include "core/exec/hardware_probe_registry.h"
+#include "core/exec/load_weight_view.h"
+#include "core/exec/measurement_sink.h"
+#include "core/exec/plan_allocator.h"
+#include "core/exec/plan_runtime.h"
 #include "core/exec/plan_shadow.h"
+#include "core/exec/probe_lite.h"
+#include "core/exec/seq_geometry.h"
+#include "core/exec/shape_executor.h"
+#include "core/exec/step4_plan_trace.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
@@ -23,14 +35,21 @@
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/expert_heat.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/plans.h"
 #include "core/plan/prefill_borrow.h"
 #include "core/plan/request_plan.h"
 #include "core/plan/residency.h"
+#include "core/plan/hand_plan.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/step_work.h"
+#include "core/plan/residency_solver.h"
+#include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
+#include "core/plan/unified_planner.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/speculation/calibrate.h"
@@ -50,8 +69,6 @@ struct GenerateRequest;
 // The shortest context a context the caller did not ask for shrinks to when its session does not fit (llama.cpp's
 // --fit stops at the same); shorter, the load fails and says what would fit.
 inline constexpr int kMinFittedCtx = 4096;
-// --ctx max for a model whose file names no context of its own.
-inline constexpr int kCtxMaxUnnamed = 262144;
 // The fewest rows of a prefill pass of an automatic size the elastic load goes down to before it gives up (a
 // shorter pass reads every weight once for fewer rows).
 inline constexpr int kElasticMinPrefill = 256;
@@ -74,12 +91,9 @@ inline constexpr int kAutoMaxPrefillRows = 4096;
 inline constexpr int kWidenBackoffDivisor = 4;
 
 struct EngineOptions {
-  int max_ctx = 8192;
-  // max_ctx was asked for (--ctx) and stays as it is.  Otherwise a context whose session does not fit in GPU memory
-  // shrinks to the longest that does, down to kMinFittedCtx tokens.
+  // A positive caller-supplied length is exact. Zero and --ctx max request capacity fitting.
+  int max_ctx = 0;
   bool ctx_given = false;
-  // --ctx max: the model's own context (Model::trained_ctx; kCtxMaxUnnamed when its file names none), or the longest
-  // the GPU and host memory hold together when that does not fit (max_ctx is set at load).
   bool ctx_max = false;
   std::string backend;       // empty = auto
   std::string backend_dir;   // empty = next to the executable
@@ -128,6 +142,9 @@ struct EngineOptions {
   // 0: by the device memory the weights leave, and the wider passes the backend names for the model and device
   // (prefill_chunk_for).
   int prefill_chunk = 0;
+  // Prompt rows used to solve initial weight placement at load time (0: default 4096 on unified skeleton load,
+  // independent of prefill_chunk so session ring capacities stay compact).
+  int load_prefill_rows = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
@@ -154,6 +171,10 @@ struct EngineOptions {
   // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
+  // Open with every layer's dense weights, embed, head and routed experts bound as independently movable allocations
+  // (flyx_open_layout_options::layer_residency), so that the executor can move them while the model is open
+  // (Engine::set_forced_shape).  The placement is the one the caps name; a load without it cannot move dense weights.
+  bool movable_residency = false;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
   // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
@@ -207,10 +228,6 @@ struct EngineOptions {
   // is the same either way.
   bool warm_prefill = true;
   bool warm_prefill_given = false;
-  // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
-  // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
-  // Benchmarks set this to false so measurements never silently alter configuration.
-  bool elastic_load = true;
   // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
   bool plan_shadow = true;
   // FLYX_PLAN=live: between requests, apply what the loaded representation takes of the chooser's pick (PlanShadow::
@@ -226,9 +243,14 @@ struct EngineOptions {
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
-  // Plan trace (offload-plan.md Section 8): JSONL trace file for load-time decisions (choose_residency,
-  // admission/refusal, opened-placement verification, PlanTable build/lookup, P7 moves). Empty (default OFF).
+  // Plan trace (offload-plan.md Section 8): JSONL trace file for planner decisions (startup measurement,
+  // choose_residency, admission/refusal, opened-placement verification, PlanPrices build/lookup, units, P7 moves).
+  // Empty (default OFF, zero overhead).
   std::string plan_trace_path;
+  // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
+  // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
+  // shape a request does not run, is refused (see publish_load_resource_manifest).
+  std::string resource_plan_file;
 };
 
 // Fills the options the caller left unset from the environment: FLYX_BACKEND,
@@ -241,11 +263,24 @@ void apply_environment(EngineOptions* o);
 // drafters (no "", all or none), each once.  False, *out empty, for anything else (flyx pack refuses it, a load
 // ignores it).
 bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string>* out);
-// The settings a model file's header recommends ("recommended": flyx pack --recommended), applied by load() after
-// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).  A
-// list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context or more
-// target layers on the GPU).  True when it set the drafter.
-bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
+// Select the first recommendation once, only when the caller supplied no drafter.
+bool apply_recommended(const nlohmann::json& header, EngineOptions* o);
+// Whether the unified load's real backend open is offered the core's reads of the model file (LoadReads),
+// mirroring the legacy open's gate: an explicit on (load_reads > 0) always offers, off (< 0) never; auto (0)
+// offers only where the system reads a model file unbuffered to profit, no read-ahead is already warming the
+// file, cold experts take no CPU path (cpu_cold), and the bytes the open copies plus the pinned/pageable host
+// bytes it keeps exceed the memory available at the open. The sum saturates: no wrap makes a huge demand small.
+bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
+                                uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
+                                uint64_t available_bytes);
+// The backend options of the unified load's opens: `options`, plus expert_load_caches=0 for the CUDA backend on the
+// unified manifest load, whose first published resource plan migrates every mapped expert layer into the paged runtime
+// and so frees load-time host copies of the device-resident expert pages unread (backends/cuda: cache_movable_pages,
+// migrate_weights).  An expert_load_caches the options already give is kept; any other backend or load is unchanged.
+// Where calibration can follow the automatic resource plan, prefer packing eligible experts
+// into the planned objects. Explicit user choices always win.
+std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load,
+                                         bool allow_publish = false);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
@@ -268,6 +303,68 @@ int auto_max_prefill_rows(const WidePrefill& wide);
 // free_bytes: 4096 from 16 GB, 2048 from 8 GB, else 1024 (engine.cpp says why), or wide.rows where that is more and
 // free_bytes is wide.free or more; at most auto_max_prefill_rows(wide), and max_rows where positive.
 int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max_rows = 0);
+
+namespace exec {
+
+// Fixed bytes outside the shared pool, per committed session. The unified path fills both
+// positions from one dry build. Separate first/additional prices remain for legacy layouts.
+struct CommittedSessionBills {
+  bool known = false;        // the backend sized both (else nothing is pending: no bill is read as 0 bytes taken)
+  bool from_live = false;    // OWNER or OFF refused: both from the layout as given (FLYX_PAGED_KV_LIVE, as before)
+  uint64_t first_device = 0, additional_device = 0;
+  uint64_t first_pinned = 0, additional_pinned = 0;        // page-locked host bytes (flyx_seq_size::pinned)
+  uint64_t first_host = 0, additional_host = 0;            // all host bytes (flyx_seq_size::host)
+  uint64_t first_unmapped = 0, additional_unmapped = 0;    // host less host_mapped: the pageable ledger's part
+};
+CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const flyx_seq_size& off);
+
+// The committed sessions and what holds them now.  `leased` is the device ledger's session leases (one per Session
+// from reserve_session until its leases go back: made, or between its lease and the end of its build); `in_flight` is
+// Engine::session_allocations_ (a Session counts one from just after its lease, under session_mu_, until its build
+// made the sequence, or until the lease went back where none was made).  Leases come and go only under session_mu_
+// and the count only rises there, so under it every lease read is either made or counted in flight; without it an
+// admission or a refused build can fall between the two reads, any number of them.
+struct SessionCounts {
+  int committed = 1;             // N = max(1, the load's session limit)
+  int leased = 0;
+  int in_flight = 0;
+  bool admission_locked = true;  // read under session_mu_
+  int paged_owners = 0;          // made sequences holding the paged K/V slots (Engine::note_paged_owner)
+};
+// Sessions a live figure (the device's free memory, the process's pinned usage, the RAM available) already holds:
+// leased less in flight, read under session_mu_ (none where it was not: every committed session stays pending, more
+// kept than needed, never a session leased or in flight taken as made).  A live figure read after the counts holds
+// each of them.  The one moment it counts one made that is not: a Session frees its sequence before its leases go back.
+int sessions_in_live_free(const SessionCounts& c);
+
+// What the committed sessions still take on each tier: N = max(1, committed), `counted` of them already in the
+// figure the bytes are taken from (plan::pending_session_bytes per tier), all at Bn once an owner holds the slots.
+struct PendingSessions {
+  int sessions = 0;  // N - counted, at least 0
+  bool owner_taken = false;
+  uint64_t device = 0, pinned = 0, host = 0, unmapped = 0;
+};
+PendingSessions pending_sessions(const CommittedSessionBills& bills, int committed, int counted, bool owner_taken);
+
+// The device bytes kept free under the sessions: --vram-reserve, the live allocator floor and the device's floor as
+// one bound (their larger, never a sum), through plan::paged_prefill_device_reserve.
+uint64_t session_device_reserve(uint64_t total, bool gpu_paged, int64_t user_reserve, uint64_t live_floor,
+                                uint64_t device_floor, uint64_t granularity);
+
+// The end of a unified load: its committed sessions against one live report (`in`: total, free, reserve, leased; the
+// bills and sessions are filled here from `bills` and `counts`, the sessions already in `free` not taken again).
+struct CommittedRoom {
+  plan::SessionRoomInputs in;  // as passed to plan::session_room
+  plan::SessionRoom room;
+  PendingSessions pending;     // the live tiers' pending sessions (device, pinned)
+  uint64_t need = 0;           // pending.device: room.need where any session is pending, else 0
+  uint64_t shortfall = 0;      // need past room.room (0 where unknown)
+  bool fits() const { return shortfall == 0; }
+};
+CommittedRoom committed_session_room(plan::SessionRoomInputs in, const CommittedSessionBills& bills,
+                                     const SessionCounts& counts);
+
+}  // namespace exec
 
 class Engine {
  public:
@@ -294,6 +391,7 @@ class Engine {
                                 std::vector<std::pair<std::string, std::string>> stage_kernels = {}) {
     new_planner_speed_ = speed;
     new_planner_stage_kernels_ = std::move(stage_kernels);
+    new_planner_speed_injected_ = true;
   }
   const plan::SpeedTable& new_planner_speed_table() const { return new_planner_speed_; }
   const std::vector<plan::LayerResidency>& loaded_layer_residency() const { return loaded_layer_residency_; }
@@ -351,6 +449,13 @@ class Engine {
   // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
   RoundCosts* round_costs() const { return opt_.learn_costs && costs_chosen_ ? &round_costs_ : nullptr; }
   RoundCosts* lookup_costs() const { return opt_.learn_costs && costs_chosen_ ? &lookup_costs_ : nullptr; }
+  // Whether the chooser has a cost for every round it may pick: one round (nothing to choose), or every round plan
+  // timed at load (time_load_rounds) with costs chosen.  A chooser over untimed rounds would compare stand-ins.
+  bool round_costs_timed() const {
+    if (plans_.widths.size() <= 1 && plans_.given.empty()) return true;
+    return costs_chosen_ && round_timed_.size() == plans_.widths.size() &&
+           std::all_of(round_timed_.begin(), round_timed_.end(), [](bool timed) { return timed; });
+  }
   // The generations under way on this engine's sessions (Generation's lifetime, any thread: sessions may generate at
   // once through the C API), and a count of their beginnings and ends: a round's cost is learned only where its
   // generation was the only one from its launch to its read.
@@ -378,17 +483,34 @@ class Engine {
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
-  flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
+  int current_resource_phase() const {
+    const int alloc_phase = plan_allocator_.active_phase();
+    return alloc_phase >= 0 ? alloc_phase : active_resource_phase_;
+  }
+  flyx_plan* round_plan(size_t i) const {
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.rounds[i];
+  }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
-  flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
+  flyx_plan* lookup_plan(size_t i) const {
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.given[i];
+  }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
-  flyx_plan* tree_plan(size_t i) const { return plans_.trees[i]; }
+  flyx_plan* tree_plan(size_t i) const {
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.trees[i];
+  }
   // Optional intra-round adaptive stopping plan per drafter (null if unavailable).
   flyx_plan* adaptive_plan(int d) const {
-    return (d >= 0 && size_t(d) < plans_.adaptive.size()) ? plans_.adaptive[size_t(d)] : nullptr;
+    if (d >= 0 && size_t(d) < plans_.adaptive.size() && plans_.adaptive[size_t(d)]) {
+      if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+      return plans_.adaptive[size_t(d)];
+    }
+    return nullptr;
   }
   const std::vector<std::vector<int>>& adaptive_checkpoints() const { return plans_.adaptive_checkpoints; }
   flyx_bmodel* bmodel() const { return bm_; }
@@ -418,12 +540,41 @@ class Engine {
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   int unmerged_chunk() const { return unmerged_chunk_; }
+  // Bench --prompts per-request forced width (GenerateRequest::prefill_chunk_override): the single forced-width
+  // path shared with --prefill-chunk.  0: none (the load's width).  While set, plan_widths() is just this width
+  // (default planner) and the new-planner prefill pick is filtered to it, both lowered through the same
+  // plan::lower_prefill via set_pass_rows.  Only for sequential use (bench: one generation at a time); the
+  // holder restores the load's width after the request so nothing leaks to the next one.
+  int per_request_forced_rows() const { return per_request_forced_rows_.load(std::memory_order_acquire); }
+  // Applies a per-request forced width through the same lowering as --prefill-chunk (set_pass_rows).  False with
+  // *err where the backend refuses the width; the flag is still set so plan_widths() stays forced (the caller
+  // restores).  Only while sole generation (bench); concurrent use is refused.
+  bool apply_per_request_prefill_chunk(int rows, std::string* err);
+  // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
+  // backend refuses; the flag is cleared regardless so the next request is not forced.
+  bool restore_prefill_chunk(int saved_rows, std::string* err);
+  // True where the per-request width is only held (per_request_forced_rows) and lowered by the request's own plan
+  // (FLYX_USE_NEW_PLANNER=1 with the new planner loaded: after its moves_before, never eagerly); false: the default
+  // planner's set_pass_rows lowering at apply and restore.
+  bool per_request_width_deferred() const;
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
-  // Maximum rows per prefill pass reported by the backend (flyx_device_info::max_prefill_rows; 0 = unlimited).
+  // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), bounded by the
+  // opened backend model's pass-by-pass launch limit (flyx_backend_abilities::prefill_launch_rows) once open.
+  // Used to bound automatic pass sizing; user-requested widths are validated via plan::user_prefill_width_refused.
   int backend_max_prefill_rows() const {
-    return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
+    int cap = device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
+    if (api_ && bm_ && api_->backend_abilities) {
+      if (cached_prefill_launch_bm_ != bm_) {
+        flyx_backend_abilities ab{};
+        cached_prefill_launch_rows_ =
+            (api_->backend_abilities(bm_, &ab) == 0 && ab.prefill_launch_rows > 0) ? int(ab.prefill_launch_rows) : 0;
+        cached_prefill_launch_bm_ = bm_;
+      }
+      if (cached_prefill_launch_rows_ > 0) cap = std::min(cap, cached_prefill_launch_rows_);
+    }
+    return cap;
   }
   // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
   int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
@@ -438,6 +589,74 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
+  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 3, zero
+  // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
+  // `layout` (reserve): the layout the load opens its sessions with, for the K/V geometry the manifests are sized
+  // from (refresh_load_kv_geometry); null: the layout last asked, else budget_.layout.  The publish asks on
+  // budget_.layout.
+  bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
+                                 const flyx_seq_layout* layout = nullptr);
+  // pack_reads (ABI 114): the reads of the file the open was given, for the phase-2 publish's packing of the experts
+  // that open deferred (calibrate_after_pack alone); valid for the call.
+  bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true,
+                                      bool calibrate_after_pack = false,
+                                      const flyx_file_reads* pack_reads = nullptr);
+  // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
+  // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
+  // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
+  // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
+  // published from a manifest without it.
+  bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
+  // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
+  // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
+  // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
+  // manifest applies (the pass runs as it always did).
+  bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
+                                     std::string* err = nullptr, int request_rows = 0);
+  bool publish_prefill_resource_plan_for_shape(
+      int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers,
+      std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
+      std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr, int64_t session_capacity = 0);
+  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
+                                    bool seed_only = false, uint64_t session_id = 0,
+                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
+                                    int64_t session_capacity = 0);
+  bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);
+  bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+  std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
+  void note_resource_phase(int phase, uint64_t session_id = 0);
+
+  // Unified execution loop entry points (core/exec/execution_loop.h):
+  // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
+  bool unified_loop_available() const;
+  // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
+  // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
+  // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
+  bool unified_manifest_load() const { return unified_manifest_load_; }
+  bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
+  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
+  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
+  bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
+  bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
+  int unified_decode_round_width() const;
+  int default_expert_group_size() const;
+  plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
+                                          uint64_t session_id = 0) const;
+  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  void release_unified_prefill_plans();
+  const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
+  const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
+  const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
+  void snapshot_router_hits_baseline();
+  bool sample_router_hits_preview(plan::ExpertHeatTable* out_preview);
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false);
+  void clear_active_decode_heat();
+  const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
+  const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
+  void clear_unified_runtime();
+  // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
+  // shared between load-time hand-plan validation and the prefill residency solver.
+  bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
@@ -490,7 +709,47 @@ class Engine {
   void note_sequence_made(double ms);
   bool can_time_borrow_pass(const Session& s, int rows) const;
   bool owns_prefill_borrow(const Session& s) const { return borrow_.owner.load(std::memory_order_acquire) == &s; }
-  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
+
+  // ---- Executor: a request forced to a 2D shape (core/exec/shape_executor.h, core/exec/forced_shape.cpp) ----
+  //
+  // set_forced_shape names the shape the next requests run as; the executor chooses nothing.  At each request's
+  // open (before its request boundary) the residency moves from where it is to the shape's layers in one backend
+  // transaction, the prefill plan is lowered for the shape's width, order and sub_rows, and the request prefills on
+  // it; at the end of the prefill the plan is freed and, for DecodeLayout::return_to_default, the residency moves back
+  // to what it was before the first forced request.  A shape the backend cannot land exactly is refused at once, or
+  // at the request's open, before anything has moved.  The planner does not run while a shape is forced.
+  struct ForcedShapeReport {
+    bool ran = false;
+    ForcedShape shape;
+    std::string refused;  // why the shape or its return was refused (empty: none)
+    ShapeMoveReport out_move, back_move;
+    PrefillWorkspaceQuote workspace;
+    double lower_ms = 0, free_ms = 0;
+    // Device and host memory (flyx_memory_info::process; the process's page-locked host memory) read before the
+    // move, after the move and the lowering, when the prefill ended, and after the return; peak is their largest.
+    uint64_t device_process_bytes[4] = {0, 0, 0, 0};
+    uint64_t peak_device_process_bytes = 0;
+    uint64_t pinned_host_bytes[4] = {0, 0, 0, 0};
+    uint64_t peak_pinned_host_bytes = 0;
+    uint64_t graph_captures = 0;  // round graphs captured since the first move of this request, read at its end
+    double graph_capture_ms = 0;
+    bool returned = false;
+  };
+  bool set_forced_shape(const ForcedShape& shape, std::string* err);
+  void clear_forced_shape();
+  bool forced_shape_active() const { return forced_.active.load(std::memory_order_acquire); }
+  bool owns_forced_shape(const Session& s) const { return forced_.owner.load(std::memory_order_acquire) == &s; }
+  ForcedShapeReport forced_shape_report() const;
+  // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
+  // the engine is destroyed).
+  ShapeExecutor shape_executor() const;
+  bool begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx_plan** handle,
+                           ShapeMoveReport* moved, std::string* err);
+  bool end_planned_shape(Session& s, flyx_plan* handle, std::span<const plan::LayerPlan> decode_layers,
+                         ShapeMoveReport* moved, std::string* err);
+  // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (end_prefill_borrow
+  // does this for every exit of a generation).  False if the return was refused or torn.
+  bool end_forced_shape(Session& s, bool inside_request);  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
   bool borrow_held_elsewhere(const Session& s) const {
     const Session* owner = borrow_.owner.load(std::memory_order_acquire);
     return owner && owner != &s;
@@ -532,12 +791,28 @@ class Engine {
     std::lock_guard lock(session_mu_);
     return full_session_;
   }
+  // Admission is a forecast, never a physical reservation. A running request protects only
+  // the growth beyond the pages already counted in the model's pools.
+  struct KvForecast {
+    uint64_t session_id = 0;
+    plan::PrefillBudgets pages{};
+    uint64_t demand_device = 0;  // linear buffers outside the manifest
+  };
+  bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
+                      const plan::SessionPlan* requested = nullptr);
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
+  // Count live sessions with paged state from successful creation through completed teardown.
+  void note_paged_owner(bool live);
+  int paged_owners() const { return paged_owners_.load(std::memory_order_acquire); }
+  // The committed sessions and what holds them now (session_mu_ tried, never waited on: exec::SessionCounts).
+  exec::SessionCounts session_counts() const;
+  // Fixed session prices cached per layout and sizing epoch.
+  exec::CommittedSessionBills committed_session_bills() const;
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
@@ -562,6 +837,48 @@ class Engine {
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
   PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
+  exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
+  exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
+  exec::PlanPricesManager* plan_prices_manager() const { return step4_prices_mgr_.get(); }
+  const ShadowSnapshot& shadow_snapshot() const { return shadow_snapshot_; }
+
+  // Step 4 unit plan lookup & traced prices publishing (active ONLY when FLYX_USE_NEW_PLANNER is ON).
+  // Strictly refuses (logs NoPlanReason, writes --plan-trace, returns null plan) â€” zero clamping, zero fallback.
+  exec::PlanPricesManager::PickUnitResult pick_step4_unit_plan(const plan::WorkKey& key, plan::PickScratch& scratch,
+                                                               uint64_t unit_id = 0, int draft_tokens = 0,
+                                                               const plan::SplitInput* split_input = nullptr,
+                                                               exec::UnitTraceRecord* deferred_trace_out = nullptr,
+                                                               bool trace_success = true,
+                                                               bool plain_decode_graph = false,
+                                                               plan::SessionKvState session_kv = {},
+                                                               flyx_seq* prefill_seq = nullptr) const;
+  void step4_trace_unit_pick(const exec::PlanPricesManager::PickUnitResult& res, const plan::WorkKey& key,
+                            const plan::SplitInput& split, const plan::PickScratch& scratch,
+                            exec::UnitTraceRecord& rec, plan::SessionKvState session_kv) const;
+  void step4_write_unit_trace(const exec::UnitTraceRecord& rec) const;
+  uint64_t step4_next_unit_id() const { return step4_next_unit_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_next_generation_id() const { return step4_next_gen_id_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t step4_prices_generation() const;
+  flyx_plan* step4_get_or_lower_prefill_plan(const plan::OffloadPlan& plan, int rows, std::string* err);
+  flyx_plan* step4_get_or_lower_round_plan(int width, int drafter, bool given, bool tree, bool adaptive,
+                                           interfaces::ColdExpertPath cold_path, flyx_plan* fallback_default,
+                                           std::string* err);
+  void step4_record_captured_graph(const plan::OffloadPlan& plan);
+  void step4_record_round_observation(int rows, const plan::OffloadPlan& plan);
+  void step4_record_decode_timing(int rows, int context, int accepted, double ms,
+                                  const std::vector<plan::LayerPlan>& layers);
+  void step4_record_prefill_observation(int rows, double elapsed_ms, const plan::OffloadPlan& plan);
+  void step4_flush_round_distribution();
+  void step4_clear_plan_cache();
+  bool rebuild_step4_plan_prices(const plan::BakedState& baked,
+                                 std::shared_ptr<const plan::MemoryTable> memory_table,
+                                 const plan::PassPricer& pricer, const plan::MoveCost& moves,
+                                 const plan::PlanDomain& single_domain, const plan::PlanDomain& fused_domain,
+                                 std::span<const plan::LayerResidency> r0_residency, const std::string& reason,
+                                 std::string* err = nullptr,
+                                 const plan::PassPricer* fused_pricer = nullptr,
+                                 const plan::MoveCost* fused_moves = nullptr,
+                                 const plan::SpeedTable* speed = nullptr);
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
   // At each request's boundary the engine can move to the expert residency and session placement the request's
@@ -661,16 +978,14 @@ class Engine {
   // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
   // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
   // nothing moved (out->why).
-  struct NewPlannerLayerMeta {
-    int n_experts = 0;
-    int top_k = 0;
-    uint64_t dense_bytes = 0;
-    uint64_t per_expert_bytes = 0;
-    bool has_kv = false;
-    uint64_t kv_bytes_per_pos = 0;
-    int kv_window = 0;
-    int kv_token_budget = 0;
-  };
+  using NewPlannerLayerMeta = exec::LoadLayerMeta;
+  // The target layers' residency a plan names where its experts differ between layers (the current layers' dense and
+  // K/V placement kept); empty where they are the same on every layer (the uniform count says it all).
+  std::vector<plan::LayerResidency> new_planner_residency_of_plan(const plan::OffloadPlan& plan) const;
+  // Whether the plan puts any layer's dense weights or experts anywhere but where the open model has them now.
+  bool new_planner_plan_changes_residency(const plan::OffloadPlan& plan) const;
+  // The load kept this layer's experts wholly resident and the backend cannot change a layer it kept whole.
+  bool new_planner_layer_experts_fixed(size_t layer) const;
   struct NewPlannerReplaceRequest {
     int gpu_layers = -1;
     int gpu_experts_per_layer = -1;
@@ -683,8 +998,15 @@ class Engine {
     bool own_row_buffers = false;
     bool has_order = false;
     bool has_cold_path = false;
-    // When set and single_plan_table is built, look up placement via pick_offload_plan.
+    // When set and single_plan_prices is built, look up placement via pick_offload_plan.
     std::optional<plan::WorkKey> pick_key;
+    plan::SessionKvState pick_session_kv;
+    // Section 3 loan outward move: non-empty borrow tag (e.g. "borrow").
+    // Validated by check_borrow_target_for_step_b; arms deferred_return on apply.
+    std::optional<std::string> borrow_target;
+    // Optional execution plan (cold_path / order / own_row_buffers) lowered for a
+    // temporary loan pass inside apply_candidate without changing opened_placement.
+    std::optional<plan::OffloadPlan> loan_exec_plan;
     bool in_place = true;
     bool another_request_open = false;
     bool move_requested = true;
@@ -705,6 +1027,9 @@ class Engine {
     bool applied_via_l4 = false;
     bool relayout_moved = false;
     uint64_t relayout_bytes = 0;
+    // Non-owning handle to the temporary wide prefill plan allocated during a
+    // Section 3 loan apply_candidate (freed by settle_replace_return before grow-back).
+    flyx_plan* loan_plan = nullptr;
   };
   // Post-load in-place placement replacement (PR 4 Step B Part 2, P7):
   // Pass-boundary validation goes strictly through MemoryTable::check_plan,
@@ -715,8 +1040,8 @@ class Engine {
   bool new_planner_active() const { return new_planner_.initialized; }
   const plan::ChosenCandidate& new_planner_active_candidate() const { return new_planner_.active; }
   uint64_t new_planner_epoch() const { return new_planner_.epoch; }
-  const plan::PlanTable* new_planner_single_plan_table() const {
-    return new_planner_.single_plan_table ? &*new_planner_.single_plan_table : nullptr;
+  const plan::PlanPrices* new_planner_single_plan_prices() const {
+    return new_planner_.single_plan_prices ? &*new_planner_.single_plan_prices : nullptr;
   }
   std::optional<plan::MemoryReservation> new_planner_deferred_return() const {
     std::lock_guard<std::mutex> lock(borrow_mu_);
@@ -757,6 +1082,7 @@ class Engine {
   // Test hook: the lock acquisition order recorded by the last
   // acquire_borrow_session_locks on this thread.
   static std::vector<std::string> recorded_lock_order_for_test();
+  void set_hand_plan_for_test(const plan::HandPlan& hp) { hand_plan_ = hp; }
 
  private:
   // The per-request plans' state (request_plans.cpp).
@@ -987,73 +1313,75 @@ class Engine {
   PrefillBorrow borrow_;
   mutable std::mutex borrow_mu_;
 
-  struct ExpertArithmetic {
-    int experts;
-    bool cpu_arithmetic;
-    bool matches(const ExpertArithmetic& other) const {
-      return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
-    }
+  // The request forced to a shape (set_forced_shape): the shape, the session whose request runs it, its plan and the
+  // residency to return to.  Guarded by borrow_mu_ like the borrow it stands beside; owner and active are atomic.
+  struct ForcedShapeState {
+    std::atomic<bool> active{false};
+    std::atomic<const Session*> owner{nullptr};
+    ForcedShape shape;
+    flyx_plan* plan = nullptr;
+    int width = 0;
+    // Cached forced prefill plan reused across requests under a paged resource plan (when Class 5 owns row banks,
+    // owned_prefill_alloc holds only DevParams/token indices, <= 2 MiB, avoiding per-request lower + plan_free).
+    flyx_plan* cached_plan = nullptr;
+    const flyx_bmodel* cached_plan_bm = nullptr;
+    int cached_width = 0;
+    interfaces::PrefillOrder cached_order = interfaces::PrefillOrder::pass_by_pass;
+    int cached_sub_rows = 0;
+    std::vector<LayerShape> default_layers;  // the residency before the first forced request
+    bool has_default = false;
+    bool return_due = false;  // a return end_forced_shape could not make inside its request
+    ForcedShapeReport report;
+    uint64_t captures_before = 0;
+    double capture_s_before = 0;
   };
-  // The free GPU and host memory a loaded drafter-free load's answer holds at (engine.cpp's PlainProbeRecord), from its
-  // own placement; ram_now: the available host memory the caller measured before the load.  pin_need: the page-locked
-  // memory that load takes beside what the process held before it opened (its own pins and its session's), which the
-  // process's cap must leave room for (flyx_backend_api::host_pinned); 0 where nothing capped it.  runtime: the GPU
-  // memory that load held past its weights and workspace (the device's free memory and the process's, less the free
-  // figure the GPU bounds are on), so that another load's figures give plain decoding's; UINT64_MAX: not known.
-  struct MemoryBounds {
-    uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
-  };
-  struct PlainLoad {
-    bool probed = false, rounded_qsa = false;
-    std::optional<ExpertArithmetic> experts;
-    // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
-    // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
-    bool cached = false, no_cache = false;
-    std::string cache_dir, cache_key;
-    // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
-    // fails leaves no record to fail with again).
-    std::string record;
-    // A cached answer's bounds, and the page-locked memory the process held before this load opened: checked again
-    // once the drafted load has opened (Engine::plain_record_holds_open).
-    MemoryBounds bounds;
-    uint64_t pinned_before = 0;
-  };
-  // pinned_before: the page-locked memory the process held before the load opened (host_pinned's usage).
-  MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const;
+  ForcedShapeState forced_;
+  mutable std::vector<flyx_node> shape_nodes_;
+  // The forced shape's open and return, under borrow_mu_ then session_mu_ (open_request's locks).
+  std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
+  bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
+                                   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
+                                   int64_t session_capacity = 0);
+  void note_forced_memory(int point);
+  // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
+  void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
+  Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
+  std::vector<LayerShape> planned_shape_return_;
+  // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
+  // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
+  // keeps in host memory, else 0.
+  int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
+                             const std::string& backend_options, int ctx) const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
-  // Whether a cached answer still holds at the memory this opened load measures: the free GPU memory plain decoding's
-  // load would place at now (the device's free memory and the process's, less what that load held past its weights and
-  // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
-  // hold, or with -v what does.
-  bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
-  // The target-only QSA probe also returns the expert arithmetic of the load it kept.
-  bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                            std::optional<ExpertArithmetic>* expert_fit);
-  // joint_lowered_: the joint fit kept fewer experts than the weights' fit (retry without the joint fit on failure).
-  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                 bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
-  // Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER.
-  // Called unconditionally from load_impl when the flag is on (never falls back
-  // to the legacy reopen loop). Quotes the whole feasible set once, builds
-  // PlanTable & picks via pick_offload_plan over SpeedTable measurements,
-  // enforces L4 admission, opens once, and checks readiness second; fails cleanly
-  // with fit_refusal_reason on any miss (zero reopen, zero old-cache reads).
-  bool load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
-                             const std::vector<std::string>& later_drafters,
-                             const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                             int dw_abi, int session_limit, bool requested_trees, std::string* err);
+  void initialize_load_prices();
+  bool fit_load_context(const flyx_memory_info& memory, std::string* err);
+  // Sole load path after file and model discovery. Host weights are ready at open. CUDA
+  // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
+  // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
+  // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
+  // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
+  bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                    int dw_abi, bool ahead_started, std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
-  bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
+  // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
+  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
+  bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
+  bool time_bound_load_rounds(std::string* err);
+  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
+  // calibration passes); RoundCosts::observe() refines every round's exact latency online during real generation.
+  bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
+                                std::string* err);
+  void refresh_cold_layer_caps();
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
-  // The prompt the load's rounds are timed on (build_and_calibrate_plans) and its prefill warm-up runs on, its last 64
+  // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
   // tokens at most.
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
@@ -1065,36 +1393,6 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
-  // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
-  // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
-  // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
-  // timed_ms_.
-  bool lower_and_time(std::string* err);
-  // One step of what the backend keeps for speed given back (flyx_backend_api::trim, counted in given_back_), the
-  // plans freed to be lowered again; false when nothing is left to give.
-  bool give_back();
-  bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
-  // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
-  // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
-  struct PassPrice {
-    plan::MemorySizeCalculator shape;
-    int experts = 0;
-    double streamed_bytes = 0;
-    int rows = 0;
-    uint64_t prefill_row_bytes = 0;
-    uint64_t session_row_bytes = 0;
-    plan::LinkModel link;
-    plan::PassCompute compute;
-  };
-  bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
-                     const PassPrice* restore = nullptr);
-  // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
-  // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan
-  // lowered after a wider one in the same open reports the wider's buffers).  widen_prefill prices wider passes by
-  // them rather than by scaling the workspace it has.
-  std::map<int, uint64_t> whole_session_at_;
-  void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.
   flyx_strata_request strata_request(std::string* dir) const;
@@ -1111,7 +1409,10 @@ class Engine {
   bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
+  mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
+  mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
@@ -1124,14 +1425,14 @@ class Engine {
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
-  std::vector<LoadAdjustment> load_adjustments_;  // automatic VRAM adjustments applied during load()
+  std::vector<LoadAdjustment> load_adjustments_;  // empty for compatibility with previous telemetry
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
-  bool costs_chosen_ = false;                       // ... learned (build_and_calibrate_plans)
+  bool costs_chosen_ = false;                       // ... learned
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
@@ -1181,6 +1482,10 @@ class Engine {
     shadow_snapshot_.gpu_layers = -1;
     shadow_snapshot_.gpu_experts_per_layer = -1;
     if (plan::use_new_planner() && plan_shadow_) plan_shadow_->advance_shadow_version(true);
+    resource_plan_bm_ = nullptr;
+    active_resource_phase_ = -1;
+    backend_weight_bytes_by_key_.clear();
+    load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
   }
   // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
   // reopen, live apply, borrow/return, and request-boundary
@@ -1189,18 +1494,42 @@ class Engine {
   std::atomic<uint64_t> shadow_version_{0};
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
-  uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
   Grammar grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;
+  // Resolve once after model defaults, before backend open. Session capacities can change
+  // without reinterpreting CLI options or changing the indexer's precision.
+  struct ResolvedKvConfig {
+    plan::KvTiers tiers;
+    std::optional<interfaces::KvIndexerSpec> indexer;
+
+    flyx_seq_layout layout(int ctx) const {
+      flyx_seq_layout sl{};
+      sl.max_ctx = ctx;
+      sl.device_positions = tiers.gpu >= 0 ? std::min(ctx, tiers.gpu) : INT32_MAX;
+      sl.method = tiers.method;
+      sl.method_arg = tiers.method_arg;
+      sl.strata_from = tiers.method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, tiers.strata_from);
+      return sl;
+    }
+
+    std::optional<bool> force_indexed() const {
+      if (!indexer) return false;
+      if (tiers.method == FLYX_KV_STRATA || tiers.strata_from != FLYX_STRATA_INHERIT) return true;
+      return std::nullopt;
+    }
+  } kv_config_;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
+  // The QSA sink past which the automatic store rounds wherever a session keeps positions in host memory
+  // (qsa_auto_rounding_sink; 0: it never rounds here, or the options fix the store or its hosting).  qsa_rounds reads
+  // it so a layout change (plan_for_capacity, a request plan's placement) never changes the store's arithmetic.
   int qsa_auto_rounded_sink_ = 0;
   // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
   // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).
@@ -1217,10 +1546,65 @@ class Engine {
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
+  // The committed sessions' budget (exec::CommittedSessionBills): N from the load's session limit, the owners the
+  // Session side notes, and B1/Bn cached per sizing.  session_bills_mu_ is a leaf: taken after session_mu_ (tried) and
+  // never held while another engine lock is taken.
+  std::atomic<int> committed_sessions_{1};
+  std::atomic<int> paged_owners_{0};
+  struct SessionBillCache {
+    bool valid = false;
+    uint64_t epoch = 0;  // session_bill_epoch_ the bills were probed at
+    exec::CommittedSessionBills bills;
+  };
+  mutable std::mutex session_bills_mu_;
+  mutable SessionBillCache session_bills_;
+  // Probe the common layout once. Capacity planning includes peak non-manifest demand once.
+  bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err,
+                           bool at_capacity = false) const;
+  void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;
+  void invalidate_session_bills() const;
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
   std::unique_ptr<PlanShadow> plan_shadow_;
+  // Step 4 planner components (initialized ONLY when FLYX_USE_NEW_PLANNER is ON).
+  std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
+  std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;
+  std::unique_ptr<exec::PlanPricesManager> step4_prices_mgr_;
+  bool new_planner_speed_injected_ = false;
+  std::string step4_cache_dir_;
+  exec::StartupCacheIdentity step4_cache_id_;
+  exec::RoundDistribution step4_round_dist_;
+  std::vector<plan::DecodeRoundMeasurement> step4_decode_timings_;
+  std::vector<plan::OffloadPlan> step4_captured_graphs_;
+  mutable std::atomic<uint64_t> step4_next_unit_id_{1};
+  mutable std::atomic<uint64_t> step4_next_gen_id_{1};
+  struct Step4PrefillPlanKey {
+    int rows = 0;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    bool own_row_buffers = false;
+    bool operator==(const Step4PrefillPlanKey&) const = default;
+  };
+  struct Step4RoundPlanKey {
+    int width = 0;
+    int drafter = -1;
+    bool given = false;
+    bool tree = false;
+    bool adaptive = false;
+    interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+    bool operator==(const Step4RoundPlanKey&) const = default;
+  };
+  mutable std::mutex step4_cache_mu_;
+  std::vector<std::pair<Step4PrefillPlanKey, flyx_plan*>> step4_prefill_plan_cache_;
+  std::vector<std::pair<Step4RoundPlanKey, flyx_plan*>> step4_round_plan_cache_;
+  std::shared_ptr<const plan::MemoryTable> step4_runtime_table_;
+  std::optional<plan::BakedState> step4_runtime_baked_;
+  std::optional<plan::PlanFacts> step4_layout_facts_;
+  std::optional<plan::PlanFacts> step4_loan_facts_;
+  plan::PassDtypes step4_runtime_dtypes_{};
+  int step4_moe_prefill_min_rows_ = 0;
+  int step4_gdn_round_max_rows_ = 0;
   plan::SpeedTable new_planner_speed_;
   std::vector<std::pair<std::string, std::string>> new_planner_stage_kernels_;
   std::vector<plan::LayerResidency> loaded_layer_residency_;
@@ -1229,7 +1613,7 @@ class Engine {
   struct NewPlannerState {
     bool initialized = false;
     std::unique_ptr<plan::MemoryTable> table;
-    std::optional<plan::PlanTable> single_plan_table;
+    std::optional<plan::PlanPrices> single_plan_prices;
     plan::ChosenCandidate active;
     int gpu_layers = 0;
     uint64_t epoch = 0;
@@ -1241,12 +1625,12 @@ class Engine {
     std::vector<int32_t> kv_copy_host;
     std::vector<plan::LayerResidency> layer_residency;
     std::vector<NewPlannerLayerMeta> layer_meta;
-    std::vector<plan::MemoryEntry> entries;
     plan::MemorySizeCalculator shape_calc{};
     int n_layers = 0;
     int max_experts = 0;
     bool has_device_budget = false;
     bool exact_load = false;
+    bool whole_layers_fixed = false;  // backend ability: a layer the load kept whole cannot give experts up
     bool pinned_load = false;
     int vdev_abi = 0;
     int vquant_abi = 0;
@@ -1271,6 +1655,8 @@ class Engine {
       int source_rows_per_pass = 0;
       int target_rows_per_pass = 0;
       std::vector<int32_t> target_next_tokens;
+      // Temporary wide plan owned by an active Section 3 loan; freed before grow-back.
+      flyx_plan* temp_plan = nullptr;
     };
     std::optional<DeferredReturn> deferred_return;
     std::optional<flyx_memory_info> last_verified_memory;
@@ -1280,6 +1666,11 @@ class Engine {
   std::optional<plan::MemoryTable::AvailableMemory> new_planner_live_available(bool has_device_budget) const;
   std::vector<int32_t> new_planner_layer_experts(int cap, const std::vector<plan::LayerResidency>& layers,
                                                    int max_experts, const std::vector<NewPlannerLayerMeta>& meta) const;
+  // Moves the residency to `layers`' own per-layer expert counts where they differ between layers and the backend takes
+  // them (flyx_backend_abilities::per_layer_expert_counts: set_expert_residency_layers); else to `uniform_experts` a
+  // layer (set_expert_residency).  Returns as set_expert_residency does.
+  int new_planner_set_residency(int uniform_experts, const std::vector<plan::LayerResidency>& layers,
+                                flyx_residency_cost* out) const;
   flyx_open_options new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
                                                 interfaces::ColdExpertPath cold_path, interfaces::PrefillOrder order,
                                                 const plan::KvTiers& tiers, int vdev_abi, int vquant_abi, int dw_abi,
@@ -1289,7 +1680,8 @@ class Engine {
                                        std::string* why) const;
   plan::MemoryTable::ObservedCandidateSizing new_planner_observe_post_open_sizing(
       const plan::QuoteRequest& q, const plan::MemoryTable::SizingInputs& inputs,
-      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws) const;
+      std::optional<int> prior_layers, std::optional<int> prior_experts, uint64_t prior_ws,
+      bool temporary_row_buffers = false) const;
   void trace_plan_event(const std::string& json_line) const;
   static std::string trace_json_escape(const std::string& s);
   mutable std::mutex host_keep_mu_;
@@ -1303,6 +1695,92 @@ class Engine {
   uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
   uint64_t host_keep_max_extra_ = 0;
   std::atomic<bool> host_keep_measured_{false};
+  // Backend-measured per-granule VMM costs and active ObjectClass bitmask reported by set_resource_plan (ABI 100/103),
+  // plus last error (F-12).
+  std::optional<plan::VmmCostModel> resource_vmm_cost_;
+  uint32_t resource_active_classes_mask_ = ~0u;
+  uint64_t pre_load_ram_available_ = 0;  // os::system_memory().available captured before legacy host weights load
+  std::optional<plan::HandPlan> hand_plan_;
+  std::unordered_set<uint64_t> session_pinned_keys_;
+  std::unordered_set<uint64_t> decode_off_gpu_keys_;
+  std::unordered_set<uint64_t> session_resident_keys_;
+  // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
+  // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
+  std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
+  std::string resource_plan_error_;
+  std::vector<LayerShape> default_resource_layers_;
+  mutable std::recursive_mutex resource_plan_mu_;
+  const flyx_bmodel* resource_plan_bm_ = nullptr;
+  int active_resource_phase_ = -1;
+  uint64_t active_resource_session_ = 0;
+  std::shared_ptr<const interfaces::SessionKvGeometry> active_resource_kv_geometry_;
+  int active_prefill_res_rows_ = 0;
+  int64_t active_prefill_res_pos_ = 0;
+  bool active_prefill_pos_invariant_ = false;
+  int active_prefill_res_sub_ = 0;
+  interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
+  std::vector<LayerShape> active_prefill_res_layers_;
+  struct CachedDecodeResourcePlan {
+    bool valid = false;
+    const flyx_bmodel* bm = nullptr;
+    uint64_t session_id = 0;
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+    int64_t context = 0;
+    bool speculation = false;
+    bool kv_fp8 = false;
+    bool kv_draft = false;
+    uint32_t active_classes_mask = 0;
+    uint64_t vmm_granule_bytes = 0;
+    std::vector<LayerShape> layers;
+    plan::FlatResourcePlan flat;
+    std::vector<uint64_t> host_read_keys;
+  };
+  struct CachedPrefillResourcePlan {
+    bool valid = false;
+    const flyx_bmodel* bm = nullptr;
+    uint64_t session_id = 0;
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+    int width = 0;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    int sub_rows = 0;
+    int64_t pos_begin = 0;
+    bool pos_invariant = false;
+    int64_t context = 0;
+    bool speculation = false;
+    bool kv_fp8 = false;
+    bool kv_draft = false;
+    bool has_hand_plan = false;
+    uint32_t active_classes_mask = 0;
+    uint64_t vmm_granule_bytes = 0;
+    size_t session_pinned_count = 0;
+    std::vector<LayerShape> layers;
+    plan::FlatResourcePlan flat;
+  };
+  CachedDecodeResourcePlan cached_decode_plan_;
+  CachedPrefillResourcePlan cached_prefill_plan_;
+
+  // Unified 2D offload planner + single-source hardware probe registry + exact step work + compiled PlanAllocator.
+  exec::HardwareProbeRegistry hw_probe_registry_;
+  plan::HardwareSpeeds hardware_speeds_;
+  std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
+  plan::SpeedFeedbackQueue speed_feedback_;
+  plan::ExpertHeatTable expert_heat_;
+  std::map<int, int> phys_to_first_visit_;
+  std::map<int, int> phys_expert_count_;
+  std::map<int, std::vector<uint64_t>> last_router_hits_by_phys_;
+  plan::UnifiedPlanner unified_planner_;
+  exec::PlanAllocator plan_allocator_;
+  std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
+  uint64_t unified_prefill_plan_ws_bytes_ = 0;
+  std::optional<plan::PrefillBudgets> steady_decode_budgets_;
+  bool unified_manifest_ready_ = false;
+  // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
+  // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
+  bool unified_manifest_load_ = false;
+  bool packed_experts_at_publish_ = false;
+  // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
+  // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).
+  LoadKvGeometry load_kv_geometry_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).
@@ -1310,91 +1788,6 @@ class Engine {
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail);
-
-bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
-                     const std::function<int()>& open_once, std::string* refuse_reason);
-
-struct NewPlannerOpenedState {
-  flyx_seq_size session{};
-  uint64_t model_device_weights = 0;
-  uint64_t model_device_workspace = 0;
-  std::optional<uint64_t> device_total_room;
-  std::optional<uint64_t> device_free;
-  std::optional<uint64_t> host_pinned_free;
-  std::optional<uint64_t> host_pageable_free;
-  std::optional<uint64_t> host_total_free;
-  int prefill_align = 1;
-  int observed_gpu_layers = -1;
-  std::optional<plan::ChosenCandidate> active_candidate;
-  std::string applied_quote_id;
-  uint64_t applied_epoch = 0;
-};
-
-struct NewPlannerLoadRequest {
-  const plan::MemoryTable* table = nullptr;
-  plan::MemoryTable::CandidatesToQuote candidates;
-  flyx_seq_layout base_layout{};
-  plan::SpeedTable speed;
-  plan::LayerWorkFn layer_work;
-  plan::LayerWorkIntoFn layer_work_into;
-  std::vector<std::pair<std::string, std::string>> stage_kernels;
-  std::optional<int> buffer_count;
-  plan::PassDtypes dtypes;
-  std::vector<plan::LayerStatic> layer_static;
-  std::vector<bool> layer_has_kv;
-  std::optional<plan::LayerWorkBranchPointsFn> branch_points;
-  plan::PassRules split_rules;
-  int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
-  int workload_context_length = 0;   // context position for initial unit lookup
-  // Canonical identifier of the active model-level drafter choice (e.g.
-  // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
-  // drafters to require a demonstrably different drafter choice on OOM.
-  std::string drafter_choice;
-  // One open attempt for the winning admission; called exactly once per
-  // drafter choice tried (never retries a narrower placement on the same
-  // drafter set, and never retries terminal non-OOM backend errors).
-  std::function<int(const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t> pinned_room)> open_once;
-  // Required teardown invoked whenever post-open readiness, alignment, or
-  // real opened bill verification fails after open_once returned success.
-  std::function<void()> teardown_open;
-  // Required post-open observation hook: queries the real opened backend for
-  // its alignment, session bill, device memory, live post-open room, and
-  // active placement/epoch.
-  std::function<std::optional<NewPlannerOpenedState>(const plan::MemoryNeeded::CandidateQuote& winner,
-                                                     std::string* reason)>
-      observe_opened;
-  // Live resource snapshot queried directly in core/exec (never via core/plan forwarding).
-  std::function<std::optional<plan::MemoryTable::AvailableMemory>()> live_snapshot;
-  // Fresh sizing of the issued request, collected under the load admission barrier.
-  std::function<plan::MemoryTable::ObservedCandidateSizing(const plan::QuoteRequest&,
-                                                           const plan::MemoryTable::SizingInputs&)>
-      observe_sizing;
-  // Per-layer readiness facts queried directly in core/exec via api_->layer_ready.
-  std::function<bool(int layer, std::string* reason)> check_layer;
-  // Optional model-level drafter-ladder advancement on genuine OOM only.
-  std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;
-  // Borrow targets validated against check_borrow_target_for_step_b.
-  std::optional<std::string> borrow_target;
-  // Plan trace file (offload-plan.md Section 8, JSONL, off by default).
-  std::string plan_trace_path;
-  // Capability & budget flags bound by Engine::load_with_new_planner.
-  bool pinned_open_capable = true;
-  bool has_device_budget = false;
-};
-struct NewPlannerLoadResult {
-  bool ok = false;
-  std::string quote_id;
-  std::string candidate_id;
-  std::string refuse_reason;
-  plan::MemoryNeeded::CandidateQuote winner;
-  std::optional<plan::OffloadPlan> picked_plan;
-  std::optional<plan::PlanTable> built_table;
-  std::optional<NewPlannerOpenedState> observed_after_open;
-  // Drafter ladder record: refused drafters with their named reasons.
-  std::vector<std::pair<std::string, std::string>> refused_drafters;
-  int open_calls = 0;
-};
-NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req);
 
 uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
                                           uint64_t offload_total);

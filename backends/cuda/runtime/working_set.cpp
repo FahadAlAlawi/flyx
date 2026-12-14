@@ -15,12 +15,94 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace flyx::cuda {
 
 #if defined(_WIN32)
 constexpr bool kTrimsPages = true;
+
+ProcessMemorySample sample_process_memory() {
+  ProcessMemorySample out;
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+    out.working_set_bytes = uint64_t(pmc.WorkingSetSize);
+    out.private_bytes = uint64_t(pmc.PrivateUsage);
+    out.page_faults = uint64_t(pmc.PageFaultCount);
+  }
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) {
+    out.avail_phys_bytes = uint64_t(ms.ullAvailPhys);
+    out.total_phys_bytes = uint64_t(ms.ullTotalPhys);
+  }
+  return out;
+}
+
+WorkingSetFloorResult set_working_set_floor(size_t min_bytes) {
+  WorkingSetFloorResult res;
+  res.requested_min_bytes = min_bytes;
+  if (min_bytes == 0) {
+    res.ok = true;
+    return res;
+  }
+  const HANDLE proc = GetCurrentProcess();
+  SIZE_T cur_min = 0, cur_max = 0;
+  DWORD cur_flags = 0;
+  (void)GetProcessWorkingSetSizeEx(proc, &cur_min, &cur_max, &cur_flags);
+
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  size_t cap = min_bytes;
+  if (GlobalMemoryStatusEx(&ms)) {
+    const size_t total = size_t(ms.ullTotalPhys);
+    const size_t os_reserve = std::max<size_t>(size_t(2) << 30, total / 8);
+    if (total > os_reserve) cap = std::min(min_bytes, total - os_reserve);
+  }
+  const size_t target_min = std::max(size_t(cur_min), cap);
+  // Windows requires max >= min. Use a soft working-set minimum (never HARDWS_MIN_ENABLE):
+  // VirtualLock enforces its quota against MinimumWorkingSetSize without hard-locking unrelated
+  // process working-set pages (CUDA VMM mappings, mapped file views, heaps) against WDDM's
+  // MmResidentAvailablePages budget.
+  const size_t target_max = std::max(size_t(cur_max), target_min + (size_t(512) << 20));
+  if (SetProcessWorkingSetSizeEx(proc, target_min, target_max,
+                                 QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+    res.ok = true;
+    res.hard_min = false;
+    res.applied_min_bytes = target_min;
+    return res;
+  }
+  const DWORD flags_err = GetLastError();
+  if (SetProcessWorkingSetSizeEx(proc, target_min, target_max, 0)) {
+    res.ok = true;
+    res.hard_min = false;
+    res.applied_min_bytes = target_min;
+    res.os_error = uint32_t(flags_err);
+    return res;
+  }
+  res.os_error = uint32_t(GetLastError());
+  return res;
+}
+
+bool lock_working_set_range(void* p, size_t bytes) {
+  if (!p || bytes == 0) return true;
+  return VirtualLock(p, bytes) != 0;
+}
+
+void unlock_working_set_range(void* p, size_t bytes) noexcept {
+  if (!p || bytes == 0) return;
+  (void)VirtualUnlock(p, bytes);
+}
+
+void prefetch_host_range(const void* p, size_t bytes) noexcept {
+  if (!p || bytes == 0) return;
+  WIN32_MEMORY_RANGE_ENTRY range{};
+  range.VirtualAddress = const_cast<void*>(p);
+  range.NumberOfBytes = bytes;
+  (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+}
 
 namespace {
 // The allocation holding an address (for a file, its whole view), read from the address space's tree alone.
@@ -71,8 +153,30 @@ size_t trim_mapped_pages(const void* p, size_t bytes) {
 #else
 constexpr bool kTrimsPages = false;
 
+ProcessMemorySample sample_process_memory() { return {}; }
+WorkingSetFloorResult set_working_set_floor(size_t) { return {}; }
+bool lock_working_set_range(void*, size_t) { return false; }
+void unlock_working_set_range(void*, size_t) noexcept {}
+void prefetch_host_range(const void*, size_t) noexcept {}
+
 size_t trim_mapped_pages(const void*, size_t) { return 0; }
 #endif
+
+size_t pageable_ws_lock_budget(size_t pageable_total, const ProcessMemorySample& pm,
+                               size_t rem_pinned_need) noexcept {
+  if (pageable_total == 0) return 0;
+  const size_t total_phys = size_t(pm.total_phys_bytes);
+  const size_t avail_phys = size_t(pm.avail_phys_bytes);
+  // Reserve at least max(2 GiB, 1/8 RAM) for Windows + WDDM plus 512 MiB for runtime pinned allocations
+  // (WC ring, mailboxes, CUDA events/staging) on top of remaining reserved host_pool demand. Never add
+  // pm.working_set_bytes: it already includes resident pinned and pageable allocations.
+  constexpr size_t kRuntimePinnedReserve = size_t(512) << 20;
+  const size_t os_wddm_reserve = std::max<size_t>(size_t(2) << 30, total_phys / 8) + kRuntimePinnedReserve;
+  const size_t headroom_needed =
+      rem_pinned_need > SIZE_MAX - os_wddm_reserve ? SIZE_MAX : rem_pinned_need + os_wddm_reserve;
+  if (avail_phys <= headroom_needed) return 0;
+  return std::min(pageable_total, avail_phys - headroom_needed);
+}
 
 namespace {
 double seconds_since(std::chrono::steady_clock::time_point t) {

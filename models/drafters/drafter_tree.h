@@ -1,0 +1,65 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The drafters' part of a target's ModelTree (models/common/decoder_tree.h), read from the drafter blocks alone: what
+// they add to the workspace the target's layers share, and the node of the paged block drafters (DFlash2, DSpark) with
+// their weights, one K/V per drafter layer and the workspace of their context step, and an MTP layer's weight parts.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
+#include "flyx/backend_abi.h"
+#include "models/common/model_tree_builder.h"
+
+namespace flyx::models::drafters {
+
+// Widens `ws` to what the drafter blocks of `d` (MTP, EAGLE-4, DFlash2, DSpine, DSpark) run in it.
+void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWorkspaceDims* ws);
+
+// One weight object of the paged drafters (DFlash2, DSpine, DSpark, EAGLE-4, MTP, KV-shared MTP, and DV): a drafter
+// block's own weights (its header: tapped-feature projection, stacked context K/V, bridge/selector/Markov/codebook,
+// norms) or one of its layers' (attention, MLP/MoE, convs, LoRA adapters), each a drafter_weights object of the
+// manifest with part = its index in drafter_weight_parts' order.  That order is the binding's: the CUDA backend
+// (backends/cuda/runtime/paged/bind_weights.cpp, drafter_part_blocks) binds part k to the same blocks, so every
+// drafter in the repository is objectified, placed, streamed and budgeted on its own like a target layer's weights.
+//
+// An MTP layer (FLYX_BLOCK_MTP) is two parts:
+//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc), optional hc_attn mix, attention, and
+//     any dedicated embed/head read by its context (plain MTP with its own head);
+//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block, and any dedicated head read by draft only.
+// Target's shared embedding and head stay in the target's embed_weights / head_weights objects.
+struct DrafterWeightPart {
+  std::string name;
+  int header_block = -1;  // the drafter header block the part belongs to
+  int block = -1;         // the block whose weights the part holds: the header itself, or one of its layer blocks
+  int layer = -1;         // -1: the header; j: the drafter's layer j (MTP: its layer part)
+  std::vector<int> blocks;  // every block whose weights the part holds, in description order (block among them)
+  uint64_t bytes = 0;
+  // The drafter's prefill context step reads this part (false: only its draft round does, so prefill evicts it).
+  bool read_by_context = true;
+  // The drafter's prefill context step reads the target's head_weights (head.norm in non-HC MTP and kv-shared MTP).
+  bool context_reads_target_head = false;
+  // How its draft round (draft_embed_read) and prefill context step (context_embed_read) read the target's one
+  // embedding table, which stays the target's embed_weights object (no part holds it).
+  interfaces::EmbedRead draft_embed_read = interfaces::EmbedRead::none;
+  interfaces::EmbedRead context_embed_read = interfaces::EmbedRead::none;
+};
+
+// Why the MTP block `b` of `d` is malformed and cannot produce weight parts ("" for every valid MTP block, with or
+// without hyper-connections, dense MLP or MoE, shared or dedicated embed/head).
+std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b);
+
+// The parts of all drafters of `d`, in binding order: drafter blocks in description order, each header first and then
+// its layers in order.  `bytes(w)` sizes one description weight as the model packs it.
+std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d, const std::function<uint64_t(int)>& bytes);
+
+// The node of all drafters of `d` in *node, one weight block per drafter_weight_parts part (part = its index); false
+// where `d` has none.  vocab_out: the target head's rows; embed_dtype: the drafter weights' format unless `ws` takes
+// 8-bit inputs.  The node's id is taken from `tb` either way, so the nodes after it keep their ids.
+bool paged_drafter_node(const flyx_model_desc& d, const interfaces::op_sizing::GenericWorkspaceDims& ws, int vocab_out,
+                        flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, interfaces::ModuleNode* node);
+
+}  // namespace flyx::models::drafters

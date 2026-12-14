@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include "core/exec/budget.h"
+#include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
 #include "core/os/os.h"
 #include "tests/common/check.h"
@@ -459,22 +461,36 @@ void check_session_budget(const char* model, EngineOptions eo) {
   eo.ctx_given = true;
   eo.speculative = false;
   eo.kv_ram = 16 * mib;
-  SchedulerOptions so;
-  so.host_cache_bytes = 0;
+  // An explicit pair cannot fit in 20 MiB. Reject it before the manifest walk instead
+  // of silently spilling the exact prefix to host or dropping a session.
+  {
+    SchedulerOptions options;
+    options.max_sessions = 2;
+    eo.vram_reserve = 4 * mib;
+    Scheduler pair(model, eo, options);
+    const bool loaded = pair.ok(&err);
+    check(!loaded && err.find("session VRAM") != std::string::npos,
+          "unified admission refuses the fixed session shortfall: " + err);
+  }
   auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why,
                  int copy_host = 0, int declined_copies = 0) {
-    eo.vram_reserve = (24 - room_mib) * mib;
-    so.max_sessions = requested;
-    Scheduler sched(model, eo, so);
-    if (!sched.ok(&err)) return check(false, err);
-    const auto& b = sched.engine()->budget();
-    // The load's own count of full-context sessions (published before the session reserved at load takes its lease).
-    TelemetrySnapshot t;
-    flyx_device_stats d{};
-    bool device_ok = false;
-    sched.telemetry(&t, &d, &device_ok);
-    check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
-              t.model.full_context_sessions == sessions &&
+    // These tiny budgets exercise the legacy placement helper in isolation. A unified
+    // load also pays the manifest's workspace and never moves rows to admit a pair.
+    plan::KvTiers tiers;
+    tiers.ram = eo.kv_ram;
+    tiers.method = eo.kv_method == "strata" ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+    tiers.vram_reserve = (24 - room_mib) * mib;
+    ResourceLedger ledger;
+    plan::Budget b;
+    int ctx = eo.max_ctx;
+    if (!plan::account(&backend, nullptr, false, false, &ctx, ctx, tiers, &ledger, &b, &err))
+      return check(false, err);
+    if (requested != 1) plan::fit_second_session(&backend, nullptr, tiers, ledger, &b, !requested);
+    check(ctx == eo.max_ctx && (requested ? requested : 2) >= sessions &&
+              ledger.available() >= sessions * b.session_bytes &&
+              b.host_budget >= sessions * b.session_host_bytes &&
+              (sessions == 2 || requested == 1 || ledger.available() < 2 * b.session_bytes ||
+               b.host_budget < 2 * b.session_host_bytes) &&
               std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
               b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
           why);
@@ -512,6 +528,14 @@ int gate_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t 
     resume_pass.get_future().wait();
   }
   return cpu->prefill(plan, seq, tokens, n, params);
+}
+// The unified path's text passes (prefill_ex, ABI 112's return_to_decode), gated alike.
+int gate_prefill_ex(flyx_plan* plan, flyx_seq* seq, const flyx_prefill_input* in, const flyx_gen_params* params) {
+  if (passes_until_pause > 0 && --passes_until_pause == 0) {
+    fourth_pass.set_value();
+    resume_pass.get_future().wait();
+  }
+  return cpu->prefill_ex(plan, seq, in, params);
 }
 
 // A synthetic 5090-shaped placement. The CPU backend executes the visited rows, while the real
@@ -565,6 +589,14 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
     if (n && t[0] == 69) long_gate.pass();
     if (n && t[0] == 84) foreground_gate.pass();
     return cpu->prefill(p, s, t, n, g);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    const int32_t* t = in->tokens;
+    if (in->n && t[0] == 66) eight_gate.pass();
+    if (in->n && t[0] == 68) short_gate.pass();
+    if (in->n && t[0] == 69) long_gate.pass();
+    if (in->n && t[0] == 84) foreground_gate.pass();
+    return cpu->prefill_ex(p, s, in, g);
   };
   flyx_test_delegate(&mock);
   SchedulerOptions options;
@@ -812,6 +844,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   auto mock = *cpu;
   mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
     *out = {kWeights, kWorkspace, kRoom, kRoom + kWeights + kWorkspace, 0};
+    // The manifest walk reuses the backing already paid for by the weight lease.
+    out->paged_device = kWeights;
     return 0;
   };
   mock.seq_size = mixed_bill;
@@ -844,6 +878,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   eo.speculative = false;
   eo.vram_reserve = 0;
   eo.kv_ram = 48000000000ll;
+  // Explicit split leaves room for the manifest and a single 1M-token session.
+  eo.kv_gpu = 480000;
   Engine engine;
   if (!engine.load(model, eo, &err, 0)) return check(false, err);
   GenerateRequest rq;
@@ -954,6 +990,7 @@ void check_interrupted_prewarm(const char* model, EngineOptions eo, const Schedu
   if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
   auto gated = *cpu;
   gated.prefill = gate_prefill;
+  gated.prefill_ex = gate_prefill_ex;
   flyx_test_delegate(&gated);
   eo.backend = "test-host-kv";
   eo.speculative = false;
@@ -1020,6 +1057,9 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
   auto failing = *cpu;
   failing.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
     return context_failed ? FLYX_ERR_DEVICE : cpu->prefill(p, s, t, n, g);
+  };
+  failing.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->prefill_ex(p, s, in, g);
   };
   failing.rewind = [](flyx_seq* s, int32_t pos, int32_t anchor) {
     return context_failed ? FLYX_ERR_DEVICE : cpu->rewind(s, pos, anchor);
@@ -1260,10 +1300,56 @@ int dv_main(const char* model, const char* backend) {
   return flyx::test::finish("scheduler_test (DV)");
 }
 
+// Observe every publication and launch in scheduler order.
+struct FusedLaunchLog {
+  std::vector<size_t> published;          // the items whose home was published, in call order
+  std::vector<std::string> calls;         // "all", "one<i>", "ok<i>", "fail<i>", in call order
+};
+exec::FusedBatchLaunch run_fused(size_t n, FusedLaunchLog* log, int refuse = -1,
+                                 bool all_ok = true, const std::vector<bool>& one_ok = {}) {
+  return exec::launch_fused_batch(
+      n,
+      [&](size_t i, std::string* err) {
+        log->published.push_back(i);
+        const bool publish_ok = int(i) != refuse;
+        if (!publish_ok) *err = "refused home " + std::to_string(i);
+        return publish_ok;
+      },
+      [&] {
+        log->calls.push_back("all");
+        return all_ok;
+      },
+      [&](size_t i) {
+        log->calls.push_back("one" + std::to_string(i));
+        return i < one_ok.size() && one_ok[i];
+      },
+      [&](size_t i) { log->calls.push_back("ok" + std::to_string(i)); },
+      [&](size_t i) { log->calls.push_back("fail" + std::to_string(i)); });
+}
+
+void check_fused_batch_publisher() {
+  using Calls = std::vector<std::string>;
+  FusedLaunchLog normal, refused, empty, split, single;
+  auto ok = run_fused(3, &normal);
+  check(ok.published && ok.fused && normal.published == std::vector<size_t>{0, 1, 2} &&
+            normal.calls == Calls{"all", "ok0", "ok1", "ok2"}, "all session plans before one launch");
+  auto failed = run_fused(3, &refused, 1);
+  check(!failed.published && failed.publish_error == "refused home 1" && refused.calls.empty() &&
+            refused.published == std::vector<size_t>{0, 1}, "mid-batch refusal submits no work");
+  check(!run_fused(0, &empty).published && empty.calls.empty(), "no empty batch launch");
+  auto fallback = run_fused(3, &split, -1, false, {true, false, true});
+  check(fallback.published && !fallback.fused && split.published == std::vector<size_t>{0, 1, 2} &&
+            split.calls == Calls{"all", "one0", "ok0", "one1", "fail1", "one2", "ok2"},
+        "individual launches retain all published bindings");
+  run_fused(1, &single, -1, false, {true});
+  check(single.calls == Calls{"all", "fail0"}, "a single refused launch is not repeated");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
+  check_fused_batch_publisher();  // no model: every mode checks it
   if (argc < 3) {
     std::fprintf(stderr, "usage: scheduler_test MODEL.flyx BACKEND [dv]\n");
     return 2;

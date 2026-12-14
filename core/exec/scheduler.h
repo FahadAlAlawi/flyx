@@ -232,6 +232,7 @@ class Scheduler {
   std::string model_;
   EngineOptions eo_;
   SchedulerOptions opt_;
+  int full_context_sessions_ = 0;
   int max_sessions_ = 1;  // configured active and resident ceiling; admission also leases both byte budgets
   // Set and reset by the scheduler thread (or the constructor) under unique engine_mu_; other threads hold a shared
   // lock while asking the engine for device figures or compiling a request's grammar so readers never block each other.
@@ -264,6 +265,8 @@ class Scheduler {
   std::vector<flyx_plan*> batch_plans_;
   std::vector<flyx_seq*> batch_seqs_;
   std::vector<const flyx_gen_params*> batch_gens_;
+  plan::PickScratch batch_pick_scratch_;
+  const plan::PlanPrices* last_fused_prices_ptr_ = nullptr;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on

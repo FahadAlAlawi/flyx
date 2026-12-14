@@ -5,13 +5,19 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/layer_work.h"
+#include "models/qwen4exp/model_tree.h"
 #include "models/vision/qwen3vl.h"
 
 namespace flyx::models::qwen4exp {
@@ -91,11 +97,126 @@ std::vector<uint64_t> integers(const GgufMeta& m, const char* name, size_t count
   return out;
 }
 
+// Whether a block of the description runs a low-rank adapter (a rank on one of its linears).
+bool runs_adapter(const flyx_model_desc& d) {
+  auto any = [](std::span<const flyx_lora> l) {
+    return std::any_of(l.begin(), l.end(), [](const flyx_lora& x) { return x.rank > 0; });
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if ((b.kind == FLYX_BLOCK_ATTN && any(b.attn.lora)) || (b.kind == FLYX_BLOCK_GDN && any(b.gdn.lora)) ||
+        (b.kind == FLYX_BLOCK_MLP && any(b.mlp.lora)) || (b.kind == FLYX_BLOCK_MOE && any(b.moe.lora)) ||
+        (b.kind == FLYX_BLOCK_HEAD && b.head.lora.rank > 0))
+      return true;
+  }
+  return false;
+}
+
+// The weights a vision encoder block (ABI 44's four kinds) names, -1s left out; false for any other kind of block.
+bool vision_block_weights(const flyx_block& b, std::vector<int>* out) {
+  auto add = [out](std::initializer_list<int> ws) {
+    for (int w : ws)
+      if (w >= 0) out->push_back(w);
+  };
+  auto norm = [&](const flyx_vnorm& n) { add({n.w, n.b}); };
+  switch (b.kind) {
+    case FLYX_BLOCK_VISION_STEM: {
+      const flyx_vision_stem_block& s = b.vision_stem;
+      add({s.patch_w, s.patch_w2, s.patch_b, s.pos_w, s.cls_token, s.cls_position});
+      norm(s.pre_norm);
+      return true;
+    }
+    case FLYX_BLOCK_VIT_ATTN: {
+      const flyx_vit_attn_block& a = b.vit_attn;
+      add({a.qkv, a.qkv_b, a.q, a.k, a.v, a.q_b, a.k_b, a.v_b, a.o, a.o_b, a.layer_scale});
+      norm(a.norm);
+      norm(a.q_norm);
+      norm(a.k_norm);
+      return true;
+    }
+    case FLYX_BLOCK_VIT_MLP: {
+      const flyx_vit_mlp_block& f = b.vit_mlp;
+      add({f.fc1, f.fc1_b, f.gate, f.gate_b, f.fc2, f.fc2_b, f.layer_scale});
+      norm(f.norm);
+      return true;
+    }
+    case FLYX_BLOCK_VISION_MERGE: {
+      const flyx_vision_merge_block& m = b.vision_merge;
+      add({m.fc1, m.fc1_b, m.fc2, m.fc2_b});
+      norm(m.norm);
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// A vision encoder's own weights, which its load path (the backend's vision store: disk by default, else pinned host
+// or device; vision_device) holds and bills, never the trunk's or a drafter's.  `weights_before`, `blocks_before`
+// and `states_before` are the tables' sizes just before the encoder was built: the trunk and every drafter were built
+// earlier, so a weight they name has an index below weights_before (Tables::weight gives a name its first index).
+// Exact: every block from blocks_before on is the encoder's, run by its program and of a vision kind; it adds no state;
+// every weight it names is new (none shared with the target or a drafter) and every new weight is named by it.  `why`
+// is non-empty for a layout the tree route cannot hold apart (the encoder then keeps the model off the route).
+struct VisionWeights {
+  std::vector<int> weights;  // ascending
+  uint64_t bytes = 0;        // their logical bytes: data plus any scales, as the file holds them
+  std::string why;
+};
+
+VisionWeights vision_only_weights(const Tables& T, std::span<const flyx_node> program, size_t weights_before,
+                                  size_t blocks_before, size_t states_before) {
+  VisionWeights out;
+  auto fail = [&](const std::string& why) {
+    out.weights.clear();
+    out.bytes = 0;
+    out.why = why;
+    return out;
+  };
+  if (T.states.size() != states_before) return fail("the vision encoder adds a description state");
+  if (program.empty()) return fail("the vision encoder has no program");
+  std::vector<uint8_t> ran(T.blocks.size(), 0);
+  for (const flyx_node& n : program) {
+    if (n.kind != FLYX_NODE_RUN) return fail("the vision program holds a node other than RUN");
+    if (n.block < 0 || size_t(n.block) >= T.blocks.size() || size_t(n.block) < blocks_before)
+      return fail("the vision program runs block " + std::to_string(n.block) + ", not one of the encoder's own");
+    ran[size_t(n.block)] = 1;
+  }
+  std::vector<int> named;
+  for (size_t b = blocks_before; b < T.blocks.size(); ++b) {
+    if (!ran[b]) return fail("block " + std::to_string(b) + " was built with the encoder but its program never runs it");
+    if (!vision_block_weights(T.blocks[b], &named))
+      return fail("block " + std::to_string(b) + " (kind " + std::to_string(T.blocks[b].kind) +
+                  ") is no vision encoder block");
+  }
+  std::sort(named.begin(), named.end());
+  named.erase(std::unique(named.begin(), named.end()), named.end());
+  for (int w : named) {
+    if (size_t(w) >= T.weights.size() || !T.weights[size_t(w)].t)
+      return fail("a vision block names weight " + std::to_string(w) + " outside the description");
+    if (size_t(w) < weights_before)
+      return fail(std::string("vision weight ") + (T.weights[size_t(w)].t->name ? T.weights[size_t(w)].t->name : "?") +
+                  " is the target's or a drafter's too (one tensor, two payers)");
+  }
+  if (named.size() != T.weights.size() - weights_before)
+    return fail("the encoder added " + std::to_string(T.weights.size() - weights_before) + " weights, its blocks name " +
+                std::to_string(named.size()));
+  for (int w : named) {
+    const flyx_weight& x = T.weights[size_t(w)];
+    for (const flyx_tensor_view* v : {x.t, x.scale, x.scale2})
+      if (v) out.bytes += v->nbytes;
+  }
+  out.weights = std::move(named);
+  return out;
+}
+
 class Decoder final : public Model {
  public:
   explicit Decoder(const ModelFile& file) : Model(file), meta_(file) {}
   const char* load_note() const override {
-    return dense_only_ ? "qwen4exp GGUF attention.compress_ratios are all zero. Using full dense attention (sparse QSA disabled)." : nullptr;
+    if (dense_only_)
+      return "qwen4exp GGUF attention.compress_ratios are all zero. Using full dense attention (sparse QSA disabled).";
+    return vision_note_.empty() ? nullptr : vision_note_.c_str();
   }
   void build(const ModelFile& file, const ModelOptions& options);
   interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
@@ -105,9 +226,11 @@ class Decoder final : public Model {
                                                              const interfaces::LayerPlacementInput& placement,
                                                              int rows_max, int64_t ctx_max) const override;
   std::vector<flyx_node> prefill_program() const override {
+    // The post-norm tap opens the head's step (output_hc's collapse, the tap, the head): a drafter's context
+    // after it keeps that one step whole, as in Inkling-2.  The context reads the taps only.
     auto p = trunk_;
-    drafters_reg_.emit_contexts(&p);
     p.push_back({FLYX_NODE_RUN, head_, 1, 0});
+    drafters_reg_.emit_contexts(&p);
     return p;
   }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {
@@ -122,6 +245,11 @@ class Decoder final : public Model {
     drafters_reg_.emit_contexts(&p);
     return p;
   }
+  const interfaces::ModuleNode* model_tree() const override;
+  interfaces::GeneratedManifest generate_tree_manifest(
+      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
+      const interfaces::TreePlacementSpec* placement = nullptr) const override;
+  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
   struct LayerBlocks {
@@ -154,6 +282,16 @@ class Decoder final : public Model {
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
   std::vector<flyx_node> trunk_;
   drafters::DrafterRegistry drafters_reg_;
+  bool tree_route_ = false;
+  Qwen4Trunk tree_trunk_;
+  interfaces::ModuleNode tree_, tree_q8_;
+  Qwen4Trunk tree_trunk_q8_;
+  // On the route with a vision encoder: its own weights (vision_only_weights), stated in every manifest as one fixed
+  // weight object whose bytes the vision load path already pays (never planned, paged or priced again).
+  std::vector<int> vision_weights_;
+  uint64_t vision_weight_bytes_ = 0;
+  std::string vision_note_;  // why a vision encoder keeps the model off the route ("" on it or without one)
+  void state_vision_weights(interfaces::GeneratedManifest* gen) const;
 };
 
 int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps) {
@@ -742,6 +880,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   run(output_hc);
   drafters_reg_.emit_post_norm_taps(&trunk_, n);
 
+  VisionWeights vision_own;
   if (vision_cfg.enabled) {
     int32_t ple_img = -1;
     if (m.has("ple.image_token_id")) {
@@ -752,12 +891,55 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     if (ple_img >= 0 && pad_img >= 0)
       require(ple_img == pad_img, "ple.image_token_id does not match <|image_pad|>");
     if (ple_img >= 0) vision_cfg.image_token_id = ple_img;
+    const size_t weights_before = tables_.weights.size(), blocks_before = tables_.blocks.size(),
+                 states_before = tables_.states.size();
     auto built = vision::build_qwen3vl_vision(file, tables_, vision_cfg, vocab_);
+    vision_own = vision_only_weights(tables_, built.program, weights_before, blocks_before, states_before);
     set_vision(std::move(built.adapter), std::move(built.program));
   }
 
   finish(h_, vocab_);
   layer_blocks_ = std::move(layers);
+
+  // Attach supported drafters to the same tree before load admission.  An MTP layer between hyper-connections that
+  // borrows the target's embedding and head is two drafter_weights parts of the drafter node (its context part and its
+  // layer part, drafters::drafter_weight_parts), planned and bound as a block drafter's; its MoE's router, shared and
+  // routed experts and its state stay the backend's fixed bill and the session's.
+  // A vision encoder joins the route only when its weights are its own alone (vision_only_weights): the trunk and
+  // drafters keep the same tree with or without it, and the encoder is a fixed weight object its load path pays.
+  if (vision() && !vision_own.why.empty())
+    vision_note_ = "qwen4exp: the vision encoder keeps the model off the tree route: " + vision_own.why;
+  tree_route_ = (!vision() || vision_own.why.empty()) && !runs_adapter(desc());
+  if (tree_route_) {
+    const auto prefill = prefill_program();
+    auto round = round_program(0, 0, false);
+    std::string why;
+    const bool trunk_read = read_qwen4_trunk(desc(), prefill, &tree_trunk_, &why);
+    require(trunk_read, "the tree route: " + why);
+    // The trunk's own reader agrees: no vision weight is a trunk weight (each is among those it leaves unclaimed).
+    for (int w : vision_own.weights)
+      require(std::binary_search(tree_trunk_.unclaimed_weights.begin(), tree_trunk_.unclaimed_weights.end(), w),
+              "the tree route: the trunk claims vision weight " + std::to_string(w));
+    vision_weights_ = vision_own.weights;
+    vision_weight_bytes_ = vision_own.bytes;
+    if (!requested.empty()) {
+      tree_trunk_.has_drafter = true;
+      drafters::widen_workspace(desc(), &tree_trunk_.draft_workspace);
+      // Both programs use the same trunk_ and registry. Validate the target-only round
+      // after removing just the registry's feature taps and post-commit context writes.
+      std::erase_if(round, [](const flyx_node& n) {
+        return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT;
+      });
+    }
+    const bool round_read = read_qwen4_round(desc(), round, &tree_trunk_, &why);
+    require(round_read, "the tree route: " + why);
+    tree_ = build_qwen4_model_tree(tree_trunk_, &desc());
+    if (tree_trunk_.has_drafter && !tree_trunk_.q8_inputs && !tree_trunk_.draft_workspace.q8_parts) {
+      tree_trunk_q8_ = tree_trunk_;
+      tree_trunk_q8_.draft_workspace.q8_parts = true;
+      tree_q8_ = build_qwen4_model_tree(tree_trunk_q8_, &desc());
+    }
+  }
 }
 
 }  // namespace
@@ -806,7 +988,7 @@ bool Decoder::layer_work_into(const interfaces::LayerWorkInput& in, interfaces::
     dims.gdn_dk = g.dk;
     dims.gdn_dv = g.dv;
     dims.gdn_conv = g.conv;
-    dims.gdn_proj_bytes = sum({g.qkv, g.z, g.b, g.a, g.norm.w});
+    dims.gdn_proj_bytes = g.body_only ? sum({g.qkv, g.z, g.b, g.a}) : sum({g.qkv, g.z, g.b, g.a, g.norm.w});
     dims.gdn_conv_bytes = sum({g.conv_w});
     dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
   } else if (mixer.kind == FLYX_BLOCK_ATTN) {
@@ -954,6 +1136,40 @@ interfaces::LayerWorkBranchPoints Decoder::layer_work_branch_points(int layer_in
     }
   }
   return models::layer_work_branch_points(dims, placement, rows_max, ctx_max);
+}
+
+const interfaces::ModuleNode* Decoder::model_tree() const { return tree_route_ ? &tree_ : nullptr; }
+
+interfaces::GeneratedManifest Decoder::generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                              const interfaces::ManifestGenOptions& opts,
+                                                              const interfaces::TreePlacementSpec* placement) const {
+  if (!tree_route_) return {};
+  try {
+    interfaces::GeneratedManifest gen =
+        opts.force_q8_workspace && tree_trunk_q8_.has_drafter
+            ? generate_qwen4_manifest(tree_q8_, tree_trunk_q8_, request, opts, placement).gen
+            : generate_qwen4_manifest(tree_, tree_trunk_, request, opts, placement).gen;
+    state_vision_weights(&gen);
+    return gen;
+  } catch (const std::exception& e) {
+    interfaces::GeneratedManifest refused;
+    refused.manifest.refusal = std::string("qwen4exp: the manifest generator failed: ") + e.what();
+    return refused;
+  }
+}
+
+// The vision encoder's weights in a stated manifest (q8 workspace or not, prefill, round, speculation, the load's
+// target_weights_only view): one fixed weight object, beside the trunk's objects and never among them, so the tree, its
+// objects and steps are the same with or without the encoder.  Its bytes are the weights' logical bytes; the vision
+// load path (vision_device: disk by default) holds and pays them, so no budget, walk or page takes them again.  A
+// refused manifest, or one that states nothing, gets nothing.
+void Decoder::state_vision_weights(interfaces::GeneratedManifest* gen) const {
+  if (vision_weights_.empty() || !gen->manifest.refusal.empty() || gen->manifest.objects.empty()) return;
+  gen->manifest.add_fixed_weight(interfaces::FixedWeightRole::vision_encoder, vision_weight_bytes_, "vision encoder");
+}
+
+interfaces::ResourceManifest Decoder::resource_manifest(const interfaces::ManifestRequest& request) const {
+  return generate_tree_manifest(request).manifest;
 }
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, std::string*) {

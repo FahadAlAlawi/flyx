@@ -77,6 +77,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->ctx_given = true;
   } else if (a == "--prefill-chunk") {
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
+  } else if (a == "--load-prefill-rows") {
+    eo->load_prefill_rows = whole_flag("--load-prefill-rows", value(), 1, INT_MAX);
   } else if (a == "--kv") {
     const std::string v = value();
     if (v != "fp8" && v != "16") std::fprintf(stderr, "error: --kv fp8 or --kv 16\n"), std::exit(2);
@@ -191,26 +193,23 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
   } else if (a == "--plan-trace") {
     eo->plan_trace_path = value();
+  } else if (a == "--resource-plan-file" || a == "--resource-plan") {
+    eo->resource_plan_file = value();
   } else {
     return false;
   }
   return true;
 }
 
-std::string engine_flags_help(int ctx) {
-  const std::string ctx_line =
-      ctx > 0
-          ? "  --ctx N              context per session (default " + std::to_string(ctx) + ", or the most that fits in\n" +
-                "                       GPU memory, at least " + std::to_string(kMinFittedCtx) + ")\n" +
-                "  --ctx max            the model's own context (its file says), or the longest the GPU and host memory\n"
-                "                       hold together when that does not fit\n"
-          : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
-            "                       GPU and host memory hold together when that does not fit)\n";
-  return ctx_line +
+std::string engine_flags_help() {
+  return "  --ctx N|max          default max fits the largest context up to the training limit\n"
+         "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by the GPU memory the weights\n"
          "                       leave, wider where the backend names wider passes for the model and GPU: gpt-oss\n"
          "                       8192 on an RTX PRO 6000 or H100; more is faster, up to the backend's pass limit,\n"
          "                       which a longer one names at load)\n"
+         "  --load-prefill-rows N  prompt rows used to solve initial weight placement at load (default 4096;\n"
+         "                       separate from --prefill-chunk so session ring capacities stay compact)\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
@@ -242,10 +241,9 @@ std::string engine_flags_help(int ctx) {
          "                       the first GPU CUDA lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
          "  --ple PLACE          n-gram table placement: auto, gpu, host, disk or hybrid\n"
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
-         "  --gpu-layers N       keep N dense layers on GPU and stream later layers through VRAM\n"
-         "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
-         "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
-         "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
+         "  --gpu-layers N, --gpu-experts N  retired. Use --resource-plan-file for explicit prefill placement\n"
+         "  --joint-fit M        auto or off (the old joint fitter is retired)\n"
+         "  --plan-switch M      auto or on (unified planning is always active)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
@@ -297,8 +295,11 @@ std::string engine_flags_help(int ctx) {
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
-          "  --plan-trace F       JSONL plan trace file for load-time decisions (choose_residency, admission,\n"
-          "                       opened-placement verification); off by default (no file, zero overhead)\n";
+          "  --plan-trace F       retired. Inspect placement with flyx solve-plan -v\n"
+          "  --resource-plan-file F hand-written JSON plan (tools/plans/README.md): the shape, per-object placement\n"
+          "                       and pull-ahead the resource walk runs; validated against the manifest and the\n"
+          "                       device/pinned budgets at load, and refused if the request runs another shape;\n"
+          "                       default is automatic placement (--resource-plan is the same flag)\n";
 }
 
 }  // namespace flyx::apps

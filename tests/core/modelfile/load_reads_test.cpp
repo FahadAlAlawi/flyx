@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // LoadReads (flyx_file_reads, ABI 84): the bytes a backend gets are the mapping's, whatever order it begins, waits for
-// and ends its tickets in; a range outside the mappings is declined; the residency judgement.
+// and ends its tickets in; a range outside the mappings is declined; the residency judgement; the unified load's open
+// options.
 
 #include <cstdint>
 #include <cstring>
@@ -9,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/engine.h"
+#include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/os.h"
 #include "tests/common/check.h"
@@ -40,6 +43,61 @@ void write_file(const std::filesystem::path& path, const std::vector<uint8_t>& d
 struct Range {
   size_t offset, bytes;
 };
+
+// The unified load's gate for offering these reads (mirrors the legacy open's): on always, off never, auto
+// only unbuffered, not read ahead, no CPU cold experts, and copied + pinned + pageable over the memory
+// available, summed without wrap.
+void test_unified_gate() {
+  using flyx::unified_load_reads_offered;
+  check(unified_load_reads_offered(1, false, true, true, 0, 0, 0, 0), "on offers whatever the gates say");
+  check(unified_load_reads_offered(2, false, false, false, 0, 0, 0, 0), "any positive load_reads is on");
+  check(!unified_load_reads_offered(-1, true, false, false, 100, 100, 100, 0), "off never offers");
+  check(!unified_load_reads_offered(-5, true, false, false, 100, 100, 100, 0), "any negative load_reads is off");
+  check(!unified_load_reads_offered(0, false, false, false, 100, 100, 100, 0), "auto: not unbuffered, no offer");
+  check(!unified_load_reads_offered(0, true, true, false, 100, 100, 100, 0), "auto: read ahead already, no offer");
+  check(!unified_load_reads_offered(0, true, false, true, 100, 100, 100, 0), "auto: CPU cold experts, no offer");
+  check(!unified_load_reads_offered(0, true, false, false, 10, 5, 5, 20), "auto: exactly fitting, no offer");
+  check(unified_load_reads_offered(0, true, false, false, 10, 5, 5, 19), "auto: one byte over, offer");
+  check(!unified_load_reads_offered(0, true, false, false, 0, 0, 0, 0), "auto: nothing copied or kept, no offer");
+  check(unified_load_reads_offered(0, true, false, false, UINT64_MAX - 1, 100, 0, 1000),
+        "auto: the sum saturates instead of wrapping small");
+  check(unified_load_reads_offered(0, true, false, false, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX - 1),
+        "auto: every term huge still exceeds a huge available");
+  check(!unified_load_reads_offered(0, true, false, false, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX),
+        "auto: saturated need equals a maximal available, no offer");
+}
+
+// The unified load's open options: the CUDA backend keeps no load-time host copies of its device-resident expert
+// pages (expert_load_caches=0), which the unified load's first resource plan would free unread; an explicit value,
+// another backend or a load off the unified manifest path leaves the options as given.
+void test_unified_open_options() {
+  using flyx::unified_open_backend_options;
+  check(unified_open_backend_options("", true, true, true) == "expert_load_caches=0,expert_pack=publish",
+        "automatic CUDA open requests direct packing");
+  check(unified_open_backend_options("expert_pack=legacy", true, true, true) ==
+            "expert_pack=legacy,expert_load_caches=0",
+        "explicit legacy packing survives automatic CUDA open");
+  check(unified_open_backend_options("expert_load_caches=1,", true, true, true) ==
+            "expert_load_caches=1,expert_pack=publish",
+        "cache and packing preferences are independent");
+  check(unified_open_backend_options("", false, true, true).empty() &&
+            unified_open_backend_options("", true, false, true).empty(),
+        "other backends and non-manifest opens do not inherit CUDA packing options");
+  check(unified_open_backend_options("", true, true) == "expert_load_caches=0", "empty options take the key alone");
+  check(unified_open_backend_options("head_cert=0", true, true) == "head_cert=0,expert_load_caches=0",
+        "the key follows the given options");
+  check(unified_open_backend_options("head_cert=0,", true, true) == "head_cert=0,expert_load_caches=0",
+        "a trailing comma takes no second one");
+  check(unified_open_backend_options("expert_load_caches=1", true, true) == "expert_load_caches=1",
+        "an explicit 1 is kept");
+  check(unified_open_backend_options("a=1,expert_load_caches=0,b=2", true, true) == "a=1,expert_load_caches=0,b=2",
+        "an explicit 0 is kept in place, not repeated");
+  check(unified_open_backend_options("head_cert=0", false, true) == "head_cert=0", "another backend: unchanged");
+  check(unified_open_backend_options("head_cert=0", true, false) == "head_cert=0", "not the unified load: unchanged");
+  check(flyx::interfaces::backend_opt_get(unified_open_backend_options("expert_load_caches_x=1", true, true),
+                                          "expert_load_caches") == "0",
+        "a longer key of the same prefix is not the key");
+}
 
 void test_page_resident() {
   // The 5070 Ti PC's latencies (f3): a disk read 0.13 ms, a hit 0.004 ms, the boundary about 0.023 ms.
@@ -252,6 +310,8 @@ void test_longest(const std::filesystem::path& path) {
 }  // namespace
 
 int main() {
+  test_unified_gate();
+  test_unified_open_options();
   test_page_resident();
   const auto dir = std::filesystem::temp_directory_path();
   const auto pid = std::to_string(flyx::os::process_id());

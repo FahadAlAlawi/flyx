@@ -1,35 +1,32 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <array>
 #include <map>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "backends/cuda/loader/weight_layout.h"
+#include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 
 namespace flyx::cuda {
+
+struct BackendOptions;
+
+// A target attention or GDN mixer starts a dense layer. Its MLP and preceding HC mixes use the same residency policy.
+std::vector<char> streamed_blocks(const flyx_model_desc& desc, const std::vector<char>& draft, int resident);
+
+struct StreamEstimate {
+  std::vector<char> blocks, host_weight;
+  size_t host_bytes = 0, ring_bytes = 0;
+};
+StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
 // The mapped path's split of a group of MoE layers (equal experts and routes, in eviction order: the larger
 // projections first): each layer's cold experts at `gpu_experts` a layer.  The load sizes each layer's pages by it
 // (plan_offload), and a residency change at quiescence moves the pages to it (ExpertAddressSpace::set_resident).
 std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int gpu_experts);
-// Complete resident slots of a mapped MoE layer at `hot` requested experts out of `experts`, anchored to the layer's
-// widest expert plane (`max_stride`): the whole experts that fit in floor(hot * max_stride / granule) device pages.
-// Every plane of the layer then takes enough device pages (ceil(slots * stride / granule)) to keep those exact `slots`
-// experts resident across gate, up, down, and scale planes together.
-inline size_t mapped_layer_resident_slots(size_t max_stride, size_t experts, size_t hot, size_t granule) {
-  if (!hot || !max_stride || !granule) return 0;
-  if (hot >= experts) return experts;
-  const size_t pages = size_mul(hot, max_stride) / granule;
-  return std::min(experts, size_mul(pages, granule) / max_stride);
-}
-inline size_t mapped_plane_device_pages(size_t total_pages, size_t stride, size_t experts, size_t resident_slots,
-                                        size_t granule) {
-  if (!resident_slots || !stride || !granule) return 0;
-  if (resident_slots >= experts) return total_pages;
-  return std::min(total_pages, size_add(size_mul(resident_slots, stride), granule - 1) / granule);
-}
 // What of an MoE layer no cold-expert path takes, mapped pages no more than the CPU's kernels or the hybrid: "GELU
 // experts", "a per-expert route scale", "a router norm of its own", "an MLP beside the experts", "a norm after the
 // experts", "a norm after their sum", with commas between them; empty where a cold path may take the layer.  The cold
@@ -78,7 +75,9 @@ struct LoadLayout {
   StreamEstimate stream;
   ColdShape cold;
   std::vector<char> experts;
+  std::vector<char> mapped_experts;  // projections with runtime-addressable expert pages
   std::vector<int> hot; // resident slots of each physical expert projection
+  std::vector<char> movable_experts;  // also map fully resident projections so they can be evicted later
   std::vector<size_t> layer_max_stride;  // widest expert plane stride (bytes/expert) of each projection's MoE layer
   std::vector<ExpertGroup> groups;  // the mapped path's, split by mapped_cold_split
   std::vector<int> placement_blocks;  // a placed layer's first MoE block (a program can visit its weights again)
@@ -89,6 +88,7 @@ struct LoadLayout {
   std::map<std::pair<int, int>, std::vector<uint64_t>> cpu_profile;
   std::array<size_t, 3> prefill_slots{};
   const char* layer_major_refusal = nullptr;  // descriptor restrictions shared with layer_major_takes
+  bool can_place_experts = false;
   size_t largest_plane = 0;
   size_t resident_expert_bytes = 0, workspace_bytes = 0;
   // Subsets of resident_expert_bytes and workspace_bytes not carved from DeviceArena: mapped expert pages
@@ -124,5 +124,6 @@ struct LoadLayout {
 LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0,
                         uint64_t device_vram = 0, std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
 int mapped_profile_routes(const flyx_model_desc& desc, const BackendOptions& options, int rows, double* out, int n_out);
+const char* layer_major_refusal(const flyx_model_desc& d);
 uint64_t query_pinned_budget(const BackendOptions& options);
 }  // namespace flyx::cuda

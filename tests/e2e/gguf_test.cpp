@@ -51,8 +51,10 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
+#include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 
@@ -84,6 +86,7 @@ struct Load {
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
   int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
+  std::string resource_plan_file{};  // EngineOptions::resource_plan_file (a prompt pass's placement)
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -105,6 +108,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.kv = how.kv;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
+  options.resource_plan_file = how.resource_plan_file;
   auto result = std::make_unique<Engine>();
   std::string error;
   if (!result->load(path, options, &error)) {
@@ -180,34 +184,7 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, co
     out_b.insert(out_b.end(), ids, ids + cnt);
     return true;
   });
-  ga.set_batched(true);
-  gb.set_batched(true);
-  *paired = 0;
-  while (!ga.done() || !gb.done()) {
-    if (!ga.done()) ga.advance(false);
-    if (!gb.done()) gb.advance(false);
-    std::vector<Generation*> ready;
-    std::vector<Generation::NextRound> nr;
-    for (Generation* g : {&ga, &gb}) {
-      Generation::NextRound r;
-      if (!g->done() && g->next_round(&r)) ready.push_back(g), nr.push_back(r);
-    }
-    if (ready.empty()) {
-      if (!ga.done()) ga.advance(true);
-      if (!gb.done()) gb.advance(true);
-      continue;
-    }
-    std::vector<flyx_plan*> plans(ready.size());
-    std::vector<flyx_seq*> seqs(ready.size());
-    std::vector<const flyx_gen_params*> gens(ready.size());
-    for (size_t i = 0; i < ready.size(); ++i)
-      plans[i] = nr[i].plan, seqs[i] = ready[i]->session()->seq(), gens[i] = &nr[i].g;
-    if (e.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) != 0)
-      throw std::runtime_error(std::string("launch_batch: ") + e.api()->last_error());
-    for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
-    *paired += ready.size() == 2;
-  }
-  if (ga.failed() || gb.failed()) throw std::runtime_error("dual batched generation failed");
+  *paired = flyx::test::run_batched_pair(e, ga, gb);
   return {out_a, out_b};
 }
 
@@ -231,6 +208,7 @@ std::vector<uint8_t> pass_state(Engine& e, const std::vector<int32_t>& prompt, c
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
+  if (!publish_session_decode_home(s, &error)) throw std::runtime_error(error);
   const auto* api = e.api();
   flyx_prefill_input in{};
   in.tokens = prompt.data();
@@ -524,24 +502,38 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
           "tiny gpt_oss: seq_limits: a pass past the session's max_rows is refused");
     // The last row's logits, greedy, after 16 rows on the engine's own plan and then max_rows rows on `pass`.
-    auto last_logits = [&](Engine& e, flyx_plan* pass) {
+    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows) {
       Session t(&e);
       flyx_gen_params g{};
       g.top_p = 1.f;
       flyx_round_result rr{};
       std::vector<float> z(size_t(e.model().desc().vocab));
       const bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
-                      api->prefill(pass, t.seq(), toks.data() + 16, lim.max_rows, &g) == 0 &&
+                      api->prefill(pass, t.seq(), toks.data() + 16, rows, &g) == 0 &&
                       api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
       if (!ok) z.clear();
       return z;
     };
     auto roomy = engine(path, backend, {.prefill_chunk = 128});
-    const auto got = last_logits(*plain, wide), want = last_logits(*roomy, roomy->prefill_plan());
+    const auto got = last_logits(*plain, wide, lim.max_rows);
+    const auto want = last_logits(*roomy, roomy->prefill_plan(), lim.max_rows);
     check(!got.empty() && got.size() == want.size() && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
           "tiny gpt_oss: seq_limits: a pass of max_rows from position 16 gives its last row the logits of a ring "
           "that holds more, bit for bit");
     if (wide) api->plan_free(wide);
+
+    const auto nodes = plain->model().prefill_program();
+    flyx_program split{FLYX_PHASE_PREFILL, 0, over, int32_t(nodes.size()), nodes.data()};
+    split.temporary = 1;
+    split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+    split.sub_rows = 64;
+    flyx_plan* layered = nullptr;
+    check(api->lower(plain->bmodel(), &split, &layered) == 0,
+          "tiny gpt_oss: layer-major temporary plan lowers over the window ring");
+    const auto split_logits = last_logits(*plain, layered, over);
+    check(!split_logits.empty() && split_logits == last_logits(*roomy, roomy->prefill_plan(), over),
+          "tiny gpt_oss: window and sinks over sub-passes match pass-by-pass logits beyond the narrow ring cap");
+    if (layered) api->plan_free(layered);
   }
 }
 
@@ -1251,6 +1243,11 @@ void one_file(const std::string& dir, const std::string& backend) {
 
 // Prefill tokens [from, to) of t at the sequence's position, in passes of up to `rows` rows that choose no token.
 bool prefill_span(Engine& e, Session& s, const std::vector<int32_t>& t, size_t from, size_t to, size_t rows = 64) {
+  {
+    std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+    std::string err;
+    if (!publish_session_decode_home(s, &err)) return false;
+  }
   for (size_t off = from; off < to; off += rows) {
     const int32_t n = int32_t(std::min<size_t>(rows, to - off));
     if (e.api()->prefill(e.prefill_plan(), s.seq(), t.data() + off, n, nullptr) != 0) return false;
@@ -1266,13 +1263,22 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   flyx_gen_params g{};
   g.top_p = 1.f;
   flyx_round_result rr{};
+  {
+    std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+    std::string err;
+    if (!publish_session_decode_home(s, &err)) return false;
+  }
   if (api->prefill(e.prefill_plan(), s.seq(), &first, 1, &g) != 0 || api->read(s.seq(), &rr) != 0 || rr.n_tokens != 1)
     return false;
   tokens->push_back(rr.tokens[0]);
   while (tokens->size() < n) {
-    if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0 || api->read(s.seq(), &rr) != 0 ||
-        rr.n_tokens <= 0)
-      return false;
+    {
+      std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+      std::string err;
+      if (!publish_session_decode_home(s, &err)) return false;
+      if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0) return false;
+    }
+    if (api->read(s.seq(), &rr) != 0 || rr.n_tokens <= 0) return false;
     drafts->insert(drafts->end(), rr.drafts, rr.drafts + rr.n_drafts);
     tokens->insert(tokens->end(), rr.tokens, rr.tokens + rr.n_tokens);
   }
@@ -1280,20 +1286,18 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   return true;
 }
 
-// gpt-oss's experts off the GPU (tiny_gpt_oss_wide.gguf: tiny_gpt_oss.py's layout with experts wide enough for mapped
-// pages): gate and up stacked at load page as one gate|up the gate names, the experts' biases beside their pages,
-// moving with their slots.  At 8 of 16 experts a layer the same kernels read every expert, so a split gives full
-// residency's tokens: plain decoding (the prompts' passes staging the host experts), prompt lookup's rounds (which read
-// them in place: a layer with expert biases gathers none), a decode profile written by one load placing the next one's
-// experts (moved between slots at load, their biases with them), every expert resident and back again
-// (set_expert_residency), the attention layers streamed beside them (gpu_layers=1: their biases and sinks stay
-// resident) and beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a streamed
-// attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the tokens, not
-// which of the two ran), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at
-// load).  The prefill warm-up the backend names (warm_prefill_rows, ABI 88): passes of 256 rows, then twice as many
-// up to the longest, past the rows prefilled, where every weight is on the GPU (and kept whole: expert_direct=0); none
-// with experts on mapped pages or a layer streamed.
-void gpt_oss_mapped(const std::string& dir) {
+// gpt-oss's experts and attention layers placed by a prompt pass's plan (--resource-plan-file; tiny_gpt_oss_wide.gguf:
+// tiny_gpt_oss.py's layout with experts wide enough to page): gate and up stacked at load as one gate|up the gate
+// names, the experts' biases in the MoE block's memory in expert order, read by the expert's own id wherever its group
+// is.  Every placement gives full residency's tokens: half the experts read in place from
+// host memory in the prompts' passes (then prompt lookup's rounds, decode returning to the solved layout), and the
+// attention layers streamed beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a
+// streamed attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the
+// tokens, not which of the two ran) and beside the host experts.  The prefill warm-up the backend names
+// (warm_prefill_rows, ABI 88): passes of 256 rows, then twice as many up to the longest, past the rows prefilled,
+// where the live plan keeps every weight on the GPU; none where it leaves one off (asked before the first request,
+// whose decode moves to the solved layout).
+void gpt_oss_placed(const std::string& dir) {
   const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
   std::vector<std::vector<int32_t>> prompts;
   for (const int n : {40, 90}) {
@@ -1310,14 +1314,6 @@ void gpt_oss_mapped(const std::string& dir) {
     }
     return all;
   };
-  auto estimate = [](Engine& e, const std::string& options) {
-    flyx_open_options oo{};
-    oo.options = options.c_str();
-    flyx_load_estimate est{};
-    if (e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
-      throw std::runtime_error("estimate_load: " + std::string(e.api()->last_error()));
-    return est;
-  };
   // The passes the backend names for a load's warm-up, given the longest pass, the alignment and the rows prefilled.
   auto warm = [](Engine& e, int32_t longest, int32_t align, int32_t prefilled) {
     int32_t out[32] = {};
@@ -1325,6 +1321,25 @@ void gpt_oss_mapped(const std::string& dir) {
     const int32_t n = api->warm_prefill_rows ? api->warm_prefill_rows(e.bmodel(), longest, align, prefilled, out, 32)
                                              : -1;
     return n < 0 ? std::vector<int32_t>{-1} : std::vector<int32_t>(out, out + n);
+  };
+  // A load whose prompt passes keep the objects `rules` name as they say (the rest resident), in passes of `how`'s
+  // rows.  A path of this process's own: the gguf_cuda runs (pdl=0, pdl=1, fusion=0) run this test at once.
+  auto placed = [&](const json& rules, Load how) {
+    const auto plan = std::filesystem::temp_directory_path() /
+                      ("flyx-gguf-test-gpt-oss-plan-" + std::to_string(flyx::os::process_id()) + ".json");
+    {
+      std::ofstream out(plan, std::ios::binary | std::ios::trunc);
+      out << json{{"shape", {{"rows", how.prefill_chunk}, {"order", "pass_by_pass"}}},
+                  {"default_keep", "resident"},
+                  {"rules", rules}};
+    }
+    how.resource_plan_file = plan.string();
+    std::string why;
+    auto e = engine(path, "cuda", how, &why);
+    std::error_code ec;
+    std::filesystem::remove(plan, ec);
+    if (!e) throw std::runtime_error("tiny gpt_oss wide, placed by " + rules.dump() + ": " + why);
+    return e;
   };
   const std::vector<int32_t> doubling = {256, 512, 1024, 2048, 4096, 8192};
   {
@@ -1336,79 +1351,40 @@ void gpt_oss_mapped(const std::string& dir) {
           "the longest, aligned, past the rows prefilled");
   }
   const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
-  check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"})) == want,
-        "tiny gpt_oss wide, its attention layers streamed and every expert on the GPU: full residency's tokens");
-  const std::string split = "gpu_experts=8,expert_profile=0";
+  // A hand plan's expert groups are of 8 experts (Engine::default_expert_group_size): part 1 is experts 8 to 15.
+  const json host_experts = {{"kind", "expert_group"}, {"parts", {1}}, {"keep", "host_read"}};
+  const json streamed_layers = {{"kind", "dense_weights"}, {"keep", "streamed"}};
   {
-    auto e = engine(path, "cuda", {.prefill_chunk = 64, .options = split});
-    const flyx_load_estimate est = estimate(*e, split);
-    if (est.experts_per_layer != 16 || est.cpu_experts) {
-      std::printf("  skip gpt-oss on mapped expert pages: the driver maps none here\n");
-      return;
-    }
-    check(tokens(*e) == want, "tiny gpt_oss wide, 8 of 16 experts on the GPU: full residency's tokens");
-    check(warm(*e, 8192, 1, 64).empty(), "tiny gpt_oss wide, 8 of 16 experts on mapped pages: no warm-up named");
-    const auto* api = e->api();
-    for (const int n : {16, 8}) {
-      flyx_residency_cost cost{};
-      check(api->set_expert_residency && api->set_expert_residency(e->bmodel(), n, &cost) == 0 && cost.pages > 0 &&
-                tokens(*e) == want,
-            "tiny gpt_oss wide, its residency changed to " + std::to_string(n) + " experts: full residency's tokens");
-    }
+    auto e = placed(json::array({host_experts}), {.prefill_chunk = 64});
+    check(warm(*e, 8192, 1, 64).empty(), "tiny gpt_oss wide, 8 of 16 experts read from host memory: no warm-up named");
+    check(tokens(*e) == want,
+          "tiny gpt_oss wide, 8 of 16 experts read from host memory in its prompt passes: full residency's tokens");
   }
-  check(tokens(*engine(path, "cuda", {.speculative = true, .prefill_chunk = 64, .drafter = "none", .options = split,
-                                      .lookup = true})) == want,
-        "tiny gpt_oss wide, 8 of 16 experts on the GPU: prompt lookup's rounds give full residency's tokens");
-  // A path of this process's own: the gguf_cuda runs (pdl=0, pdl=1, fusion=0) run this test at once.
-  const auto profile = std::filesystem::temp_directory_path() /
-                       ("flyx-gguf-test-gpt-oss-profile-" + std::to_string(flyx::os::process_id()));
-  std::error_code ec;
-  std::filesystem::remove_all(profile, ec);
-  for (const char* placed : {"by no profile", "by the profile the load before wrote"})
-    check(tokens(*engine(path, "cuda", {.prefill_chunk = 64,
-                                        .options = "gpu_experts=8,expert_profile=" + profile.generic_string()})) ==
-              want,
-          std::string("tiny gpt_oss wide, 8 of 16 experts placed ") + placed + ": full residency's tokens");
-  check(std::filesystem::exists(profile), "tiny gpt_oss wide: the mapped split wrote its decode profile");
-  std::filesystem::remove_all(profile, ec);
-  {
-    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1,gpu_experts=8"});
-    check(tokens(*streamed) == want,
-          "tiny gpt_oss wide, its attention layers streamed and 8 of 16 experts on the GPU: full residency's tokens");
-    check(warm(*streamed, 8192, 1, 64).empty(), "tiny gpt_oss wide, its attention layers streamed: no warm-up named");
+  check(tokens(*placed(json::array({host_experts}),
+                       {.speculative = true, .prefill_chunk = 64, .drafter = "none", .lookup = true})) == want,
+        "tiny gpt_oss wide, 8 of 16 experts read from host memory in its prompt passes: prompt lookup's rounds give "
+        "full residency's tokens");
+  for (const bool host : {false, true}) {
+    const std::string what = std::string("tiny gpt_oss wide, its attention layers streamed beside ") +
+                             (host ? "8 of 16 experts on the GPU" : "every expert on the GPU");
+    auto e = placed(host ? json::array({streamed_layers, host_experts}) : json::array({streamed_layers}),
+                    {.prefill_chunk = 64});
+    check(warm(*e, 8192, 1, 64).empty(), what + ": no warm-up named");
+    check(tokens(*e) == want, what + ": full residency's tokens");
   }
-  {
-    auto streamed = engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"});
-    check(warm(*streamed, 8192, 1, 64).empty(),
-          "tiny gpt_oss wide, its attention layers streamed beside every expert: no warm-up named");
-  }
-  const std::string cpu = "gpu_experts=8,expert_direct=0";
-  auto whole = engine(path, "cuda", {.prefill_chunk = 64, .options = cpu});
-  const flyx_load_estimate kept = estimate(*whole, cpu);
-  check(kept.cpu_experts == 0 && kept.experts_per_layer == 0 && tokens(*whole) == want,
-        "tiny gpt_oss wide, expert_direct=0: its layers kept whole (no expert an axis), full residency's tokens");
-  check(warm(*whole, 8192, 1, 64) == doubling, "tiny gpt_oss wide, expert_direct=0 (kept whole): the warm-up named");
 }
 
 // gpt-oss's experts from the core's reads of the file at load (EngineOptions::load_reads = 1, as FLYX_LOAD_READS=on:
 // every range from the disk): gate and up stored apart and stacked at load are one expert copy, each staging chunk of
 // it one run of each part's rows in the file (WeightLoader::ExpertCopy::parts), queued ahead with the down (bind's
-// moe_ahead) and taken in that order; the tiny gpt-oss's MXFP4 experts at full residency, and the wide one's at full
-// residency and at 8 of 16 experts on mapped pages.  Every expert tensor's bytes come from the core's reads, none is
-// read twice and every range begun is taken, with the mapping's tokens.  Where the model file does not open
+// moe_ahead) and taken in that order; the tiny gpt-oss's MXFP4 experts and the wide one's.  Every expert tensor's
+// bytes come from the core's reads, none is read twice and every range begun is taken, with the mapping's tokens.  Where the model file does not open
 // unbuffered: skipped.
 void gpt_oss_load_reads(const std::string& dir) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back(int32_t((i * 37 + 11) % 250));
-  struct Case {
-    std::string file, options;
-    bool mapped;  // the split leaves experts on mapped host pages
-  };
-  const std::vector<Case> cases = {{"tiny_gpt_oss", "", false},
-                                   {"tiny_gpt_oss_wide", "", false},
-                                   {"tiny_gpt_oss_wide", "gpu_experts=8,expert_profile=0", true}};
-  for (const Case& c : cases) {
-    const std::string path = dir + "/" + c.file + ".gguf";
+  for (const std::string file : {"tiny_gpt_oss", "tiny_gpt_oss_wide"}) {
+    const std::string path = dir + "/" + file + ".gguf";
     {
       flyx::os::MappedFile f;
       std::string err;
@@ -1418,22 +1394,11 @@ void gpt_oss_load_reads(const std::string& dir) {
         continue;
       }
     }
-    const std::string what = c.file + (c.options.empty() ? " at full residency" : ", " + c.options);
-    auto plain = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = -1});
+    const std::string what = file;
+    auto plain = engine(path, "cuda", {.prefill_chunk = 32, .load_reads = -1});
     check(!plain->load_reads().offered, what + ": load_reads=-1 reads the mapping");
     const auto want = tokens_of(*plain, prompt, 24);
-    auto e = engine(path, "cuda", {.prefill_chunk = 32, .options = c.options, .load_reads = 1});
-    if (c.mapped) {
-      flyx_open_options oo{};
-      oo.options = c.options.c_str();
-      flyx_load_estimate est{};
-      if (e->api()->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
-        throw std::runtime_error("estimate_load (" + what + "): " + std::string(e->api()->last_error()));
-      if (est.experts_per_layer != 16 || est.cpu_experts) {
-        std::printf("  skip %s: the driver maps no expert pages here\n", what.c_str());
-        continue;
-      }
-    }
+    auto e = engine(path, "cuda", {.prefill_chunk = 32, .load_reads = 1});
     const LoadReads::Record& rec = e->load_reads();
     const flyx_model_desc& d = e->model().desc();
     std::vector<int> experts;
@@ -1595,6 +1560,17 @@ bool same_rounds(const std::vector<flyx_round_result>& a, const std::vector<flyx
 // Size both rings at a context where even the tiny FP8 MTP cache saves more than a 2 MiB VMM allocation granule.
 constexpr int ring_sizing_ctx = 32768;
 
+// The fixture reserves slots for 512 tokens. Compare the same independent allocation at each hypothetical
+// context length, including lengths beyond that reservation, and report a refused quote directly.
+uint64_t ring_session_bytes(Engine& e, int ctx) {
+  flyx_seq_layout layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  layout.paged_kv = FLYX_PAGED_KV_OFF;
+  flyx_seq_size size{};
+  if (e.api()->seq_size(e.bmodel(), &layout, &size) != 0)
+    throw std::runtime_error(std::string("ring seq_size: ") + e.api()->last_error());
+  return size.device;
+}
+
 // A sliding-window DFlash2 drafter's context cache as a ring of slots (backend option dflash_ring, on by default)
 // beside the same cache a slot a position (dflash_ring=0): at max_ctx 512, prefill passes of 64 rows and rounds of 16,
 // the window of 8 in a ring of 128 slots (256 with wide rounds) that a 300-token prompt and its reply wrap around.
@@ -1627,18 +1603,17 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     flat_load.options = "dflash_ring=0";
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
-    auto bytes = [&](Engine& e, int ctx) {
-      uint64_t b = 0;
-      return e.api()->seq_bytes(e.bmodel(), ctx, &b) == 0 ? b : uint64_t(0);
-    };
-    const uint64_t ring_bytes = bytes(*ring_eng, ring_sizing_ctx), flat_bytes = bytes(*flat_eng, ring_sizing_ctx);
+    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
+    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
     check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": the ring shrinks a session (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) +
               " bytes)");
     // The cache's max_ctx + 32 positions: at 96 no more than the ring's 128 slots, at 64 fewer.
-    for (int ctx : {64, 96})
-      check(bytes(*ring_eng, ctx) > 0 && bytes(*ring_eng, ctx) == bytes(*flat_eng, ctx),
+    for (int ctx : {64, 96}) {
+      const uint64_t short_bytes = ring_session_bytes(*ring_eng, ctx);
+      check(short_bytes > 0 && short_bytes == ring_session_bytes(*flat_eng, ctx),
             "  at max_ctx " + std::to_string(ctx) + ", a cache no longer than the ring: no ring, the flat bytes");
+    }
     std::vector<int32_t> tr_toks, fl_toks;
     const auto tr = traced(*ring_eng, wrap_p, 48, &tr_toks);
     const auto fl = traced(*flat_eng, wrap_p, 48, &fl_toks);
@@ -1793,6 +1768,37 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
   prompt.resize(384);
   while (filler.size() < 384) filler.insert(filler.end(), p.rbegin(), p.rend());
   filler.resize(384);
+  {
+    auto plain = engine(model, backend, {.speculative = false, .prefill_chunk = 192, .max_ctx = 800});
+    const auto* api = plain->api();
+    if (api->prefill_align(plain->bmodel()) > 1) {
+      const auto nodes = plain->model().prefill_program();
+      flyx_program split{FLYX_PHASE_PREFILL, 0, 192, int32_t(nodes.size()), nodes.data()};
+      split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+      split.sub_rows = 64;
+      flyx_plan* layered = nullptr;
+      check(api->lower(plain->bmodel(), &split, &layered) == 0, "GDN layer-major prefill lowers");
+      if (layered) {
+        // The first checkpoint is the start state of a sub-pass. The second is an interior chunk boundary.
+        for (int at : {64, 96}) {
+          Session src(plain.get()), fresh(plain.get());
+          std::string err;
+          std::vector<int32_t> got, want, got_drafts, want_drafts;
+          const bool ok = src.init(&err) && fresh.init(&err) &&
+                          api->prefill_snapshot(src.seq(), at) == 0 &&
+                          api->prefill(layered, src.seq(), prompt.data(), 192, nullptr) == 0 &&
+                          api->checkpoint(src.seq(), 0) == at && api->restore(src.seq(), 0, prompt[at]) == at &&
+                          prefill_span(*plain, fresh, prompt, 0, at, 192) &&
+                          decode_from(*plain, src, prompt[at], 24, &got, &got_drafts) &&
+                          decode_from(*plain, fresh, prompt[at], 24, &want, &want_drafts);
+          check(ok && same_tokens(got, want),
+                "GDN layer-major snapshot at " + std::to_string(at) +
+                    (ok ? "" : std::string(" (") + (err.empty() ? api->last_error() : err.c_str()) + ")"));
+        }
+        api->plan_free(layered);
+      }
+    }
+  }
   struct Case {
     const char* options;
     int kv;
@@ -1814,10 +1820,9 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
     const auto* api = ring_eng->api();
-    uint64_t ring_bytes = 0, flat_bytes = 0;
-    const bool sized = api->seq_bytes(ring_eng->bmodel(), ring_sizing_ctx, &ring_bytes) == 0 &&
-                       flat_eng->api()->seq_bytes(flat_eng->bmodel(), ring_sizing_ctx, &flat_bytes) == 0;
-    check(sized && ring_bytes < flat_bytes,
+    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
+    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
+    check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": a ring of slots (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) + " bytes)");
     // The flat cache's continuation of a fresh prefill of the prompt to `at`, in the same passes.
     auto fresh_from = [&](size_t at, std::vector<int32_t>* tokens, std::vector<int32_t>* drafts) {
@@ -2350,17 +2355,21 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
-// A prefill chunk of the backend's pass limit (flyx_device_info::max_prefill_rows) loads and one past it is refused at
-// load, the message naming the limit; a backend without a limit (0) has nothing to check.
+// A prefill chunk of the backend's pass limit -- the opened model's reported
+// flyx_backend_abilities::prefill_launch_rows, the widest pass-by-pass pass lower() takes -- loads and one past it is
+// refused at load, the message naming the limit; a backend reporting no finite limit (the cpu_ref fallback's
+// sentinel) has nothing to check.
 void prefill_chunk_range(const std::string& dir, const std::string& backend) {
-  EngineOptions probe;
-  probe.backend = backend;
-  std::string found, why;
-  flyx_device_info dev{};
-  if (!probe_device(probe, &found, &dev, &why)) return check(false, "probe the device: " + why);
-  const int cap = dev.max_prefill_rows;
-  if (cap <= 0) return;
   const std::string path = dir + "/tiny_gguf.gguf";
+  std::string why;
+  auto opened = engine(path, backend, {.prefill_chunk = 16, .max_ctx = 1024}, &why);
+  if (!opened) return check(false, "load tiny_gguf for its prefill launch limit: " + why);
+  flyx_backend_abilities abilities{};
+  if (flyx_backend_query_abilities(opened->api(), opened->bmodel(), &abilities) != 0)
+    return check(false, "query backend abilities for the prefill launch limit");
+  const int cap = abilities.prefill_launch_rows;
+  if (cap <= 0 || cap >= INT32_MAX - FLYX_MAX_ROWS) return;
+  opened.reset();
   const bool most = engine(path, backend, {.prefill_chunk = cap, .max_ctx = 1024}, &why) != nullptr;
   const std::string loaded = why;
   const bool past = !engine(path, backend, {.prefill_chunk = cap + 1, .max_ctx = 1024}, &why) &&
@@ -2400,16 +2409,26 @@ int main(int argc, char** argv) {
     gpt_oss(dir, backend);
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
-    if (backend == "cuda") gpt_oss_mapped(dir);
-    gemma4_dense(dir, backend);
-    gemma4_moe(dir, backend);
-    gemma4_moe_nvfp4(dir, backend);
-    gemma4_assistant(dir, backend);
-    gemma4_flyx(dir, backend);
-    gemma4_e(dir, backend);
-    gemma4_e_head_dim_512(dir, backend);
-    gemma4_kept_whole(dir, backend);
-    gemma4_passes(dir, backend);
+    if (backend == "cuda") gpt_oss_placed(dir);
+    // Run every numerical case on cpu_ref and as soon as this architecture
+    // provides a tree. Until then CUDA must refuse every variant at the loader.
+    if (backend == "cuda" && !engine(dir + "/tiny_gemma4.gguf", "cpu_ref")->model().model_tree()) {
+      for (const std::string stem : {"gemma4", "gemma4_moe", "gemma4_e"}) {
+        const auto why = refusal(dir + "/tiny_" + stem + ".gguf", backend, {});
+        check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos,
+              stem + ": no legacy CUDA fallback without a tree (" + why + ")");
+      }
+    } else {
+      gemma4_dense(dir, backend);
+      gemma4_moe(dir, backend);
+      gemma4_moe_nvfp4(dir, backend);
+      gemma4_assistant(dir, backend);
+      gemma4_flyx(dir, backend);
+      gemma4_e(dir, backend);
+      gemma4_e_head_dim_512(dir, backend);
+      gemma4_kept_whole(dir, backend);
+      gemma4_passes(dir, backend);
+    }
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

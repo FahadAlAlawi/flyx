@@ -40,8 +40,12 @@ class LoadReads {
   LoadReads(const LoadReads&) = delete;
   LoadReads& operator=(const LoadReads&) = delete;
 
-  // For flyx_open_options::file_reads (its semantics: include/flyx/backend_abi.h); valid while this lives.
+  // For flyx_open_options::file_reads and a phase-2 flyx_resource_plan::file_reads (ABI 114; their semantics:
+  // include/flyx/backend_abi.h); valid while this lives.
   const flyx_file_reads* abi() const { return &abi_; }
+  // The buffers no ticket holds given back to the system: a reader kept from one call to the next (an open whose
+  // experts a publish packs) holds no memory between them.  The next reads allocate again.
+  void release_idle_buffers();
   int64_t begin(const void* src, uint64_t bytes);
   const void* wait(int64_t ticket);
   void end(int64_t ticket);
@@ -52,9 +56,9 @@ class LoadReads {
   // 4.15-4.4 three or four, 3.7-4.4 eight; an XG7000 2 TB 3.45-4.4 one, 3.8-4.6 two, 3.9-4.6 three or four, 3.85-4.2
   // eight (both PCIe 4.0 NVMe, f3).  SATA, USB, RAID and PCIe 5.0 drives are not measured.
   static constexpr int kInFlight = 2;
-  // Buffers that hold bytes: the reads in flight and the one the backend works on.  A ticket waited for is read even
-  // past it (the backend holds more than one).
-  static constexpr int kHeld = kInFlight + 1;
+  // Buffers that hold bytes: the reads in flight plus ready lookahead cushions so NVMe stays continuously fed across
+  // layer setup boundaries.  A ticket waited for is read even past it (the backend holds more than one).
+  static constexpr int kHeld = kInFlight + 3;
 
   struct Report {
     uint64_t read_bytes = 0;      // read from the disk, unbuffered

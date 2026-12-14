@@ -2,11 +2,19 @@
 // Prefill passes and rounds (graphs, the token ring), waiting for the device, rollback, checkpoints and their
 // snapshots in host memory.
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <stdexcept>
+#include <variant>
 #include <string>
 #include <thread>
 #include <utility>
@@ -17,9 +25,10 @@
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
+#include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/window_ring.h"
-#include "backends/cuda/runtime/offload/split_round.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "core/interfaces/startup_probe.h"
 #include "ops/vision/ref.h"
 
 namespace flyx::cuda {
@@ -162,11 +171,41 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     if (bytes == 0) return;
     CK(cudaMemcpyAsync(save ? host : dev, save ? dev : host, bytes, cudaMemcpyDefault, s->st));
   };
+  // Paged ShortConv and SWA K/V objects may be unmapped on the device between streamed prefill passes
+  // (mid-prefill checkpoints run before decode pins them), with their canonical bytes sitting in
+  // ObjectTable's pinned host backing from prefill write-backs. Route saves from whichever backing is live
+  // (device when resident/mapped, else host_valid), and route restores to device (when mapped) and host
+  // (when unmapped or already host-backed) so subsequent streamed prefill pulls see the restored state.
+  auto move_paged = [&](int tid, size_t offset, void* ckpt_host, size_t bytes) {
+    paged::paged_move(s->m, tid, offset, ckpt_host, bytes, save, s->st);
+  };
   for (auto& g : s->gdn) {
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
-  for (auto& sc : s->sconv) move(sc.ckp_win[c], sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
+  }
+  bool zeroed_synced = false;
+  for (auto& sc : s->sconv) {
+    const size_t bytes = size_t(sc.w_stride) * sizeof(float);
+    if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged) {
+      if (save && pos == 0) {
+        // Position 0's window is the zero state whatever the object holds: an unmapped window may have no home yet (a
+        // fresh owner's) or another sequence's committed copy.  The checkpoint's host bytes are written once nothing
+        // queued on the stream still reads them (a restore of this slot).
+        if (!std::exchange(zeroed_synced, true)) CK(cudaStreamSynchronize(s->st));
+        std::memset(sc.ckp_win[c], 0, bytes);
+        continue;
+      }
+      const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * bytes;
+      if (!save && !s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, size_t(sl) * bytes, bytes))
+        paged::paged_fill_host_window(s->m, sc.paged_obj_id, 0, win_bytes);  // the next pass pulls the whole window
+      move_paged(sc.paged_obj_id, size_t(sl) * bytes, sc.ckp_win[c], bytes);
+    } else {
+      move(sc.ckp_win[c], sc.win + sl * sc.w_stride, bytes);
+    }
+  }
   for (auto& ib : s->index_bufs) {
     const int tail = pos % ib.group;
     if (tail <= 0) continue;
@@ -182,12 +221,22 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       const KvSpec& ks = s->m->states.kv[i];
       const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
       const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
-      move(kb.ckp_k[c], kb.k, bytes);
-      move(kb.ckp_v[c], kb.v, bytes);
-      if (ks.fp8) {
-        const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
-        move(kb.ckp_ks[c], kb.ks, sbytes);
-        move(kb.ckp_vs[c], kb.vs, sbytes);
+      if (kb.paged_k_id >= 0 && kb.paged_v_id >= 0 && s->m->paged) {
+        move_paged(kb.paged_k_id, 0, kb.ckp_k[c], bytes);
+        move_paged(kb.paged_v_id, 0, kb.ckp_v[c], bytes);
+        if (ks.fp8) {
+          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
+          move_paged(kb.paged_k_id, kb.paged_k_scale_off, kb.ckp_ks[c], sbytes);
+          move_paged(kb.paged_v_id, kb.paged_v_scale_off, kb.ckp_vs[c], sbytes);
+        }
+      } else {
+        move(kb.ckp_k[c], kb.k, bytes);
+        move(kb.ckp_v[c], kb.v, bytes);
+        if (ks.fp8) {
+          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
+          move(kb.ckp_ks[c], kb.ks, sbytes);
+          move(kb.ckp_vs[c], kb.vs, sbytes);
+        }
       }
     } else if (kb.qsa_ckp_rows() > 0) {
       const QsaCache& qc = kb.qsa;
@@ -195,28 +244,23 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       const int win_n = std::max(0, pos - win_lo);
       if (win_n <= 0) continue;
       const KvSpec& ks = s->m->states.kv[i];
-      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-      const size_t row_bytes = size_t(ks.nkv) * size_t(ks.hd) * elem;
-      const size_t sc_bytes = size_t(ks.nkv) * sizeof(float);
-      const int ring_base = qc.sink + qc.slots * qc.group;
-      auto move_ring = [&](void* host_ptr, void* dev_ptr, size_t unit) {
-        int done = 0;
-        while (done < win_n) {
-          const int p = win_lo + done;
-          const int off = (p - qc.sink) % qc.tail;
-          const int chunk = std::min(win_n - done, qc.tail - off);
-          const int slot = ring_base + off;
-          move(static_cast<uint8_t*>(host_ptr) + size_t(done) * unit,
-               static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
-          done += chunk;
-        }
-      };
-      move_ring(kb.ckp_k[c], kb.k, row_bytes);
-      move_ring(kb.ckp_v[c], kb.v, row_bytes);
-      if (ks.fp8) {
-        move_ring(kb.ckp_ks[c], kb.ks, sc_bytes);
-        move_ring(kb.ckp_vs[c], kb.vs, sc_bytes);
-      }
+      // The exact window [win_lo, pos) between the checkpoint's page-locked rows (a position a row from win_lo) and
+      // the device ring past the slots (kb.ref()'s cells: sink + slots * group on, `tail` of them), through the mover
+      // a QSA home's own copies take; the scales of an FP8 cache beside them.
+      paged::SparseKvHome ckp;
+      ckp.k = static_cast<uint8_t*>(kb.ckp_k[c]);
+      ckp.v = static_cast<uint8_t*>(kb.ckp_v[c]);
+      ckp.ks = ks.fp8 ? kb.ckp_ks[c] : nullptr;
+      ckp.vs = ks.fp8 ? kb.ckp_vs[c] : nullptr;
+      ckp.row = size_t(ks.nkv) * size_t(ks.hd) * (ks.fp8 ? 1 : sizeof(kv16));
+      ckp.nkv = ks.nkv;
+      ckp.origin = win_lo;
+      ckp.tier = paged::home_tier(/*pageable=*/false, /*host_in_place=*/true);
+      const KvRef cells = kb.ref();
+      // The mover skips a missing plane, where a copy of it failed before.
+      if (!ckp.k || !ckp.v || (ks.fp8 && (!ckp.ks || !ckp.vs || !cells.ks || !cells.vs)))
+        throw std::logic_error("a QSA checkpoint without its planes");
+      paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st);
     }
   }
   const size_t w = size_t(s->m->states.ring_width);
@@ -273,7 +317,8 @@ void poll_event(cudaEvent_t e, double first_sleep_us) {
 void wait_round(flyx_seq* s, cudaEvent_t e) {
   const WaitMode w = s->m->opt.wait;
   const auto t0 = std::chrono::steady_clock::now();
-  if (w == WaitMode::spin || (w == WaitMode::automatic && s->round_wait_us < kSpinBelowUs))
+  if (w == WaitMode::spin ||
+      (w == WaitMode::automatic && (s->m->startup_cold_probes || s->round_wait_us < kSpinBelowUs)))
     CK(cudaEventSynchronize(e));
   else
     poll_event(e, std::min(0.75 * s->round_wait_us - 200.0, 4000.0));
@@ -319,7 +364,13 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   // a slide left would draft from a canvas of text no longer there).
   forget_canvas(s, s->st);
   s->position = position;
+  s->kept_state = position > 0;
   s->round = round;
+  for (auto& kb : s->kv) {
+    if (kb.paged_draft_id >= 0 && kb.paged_draft_valid_pos > position) {
+      kb.paged_draft_valid_pos = position;
+    }
+  }
   s->update_write_hi();
 }
 
@@ -328,15 +379,31 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 }
 
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
+// Never shrink positional demand buffers or paged K/V here: rewind(pos > 0) falls back to reset_state before the
+// caller restores a local checkpoint whose linear K/V in [0, ck.pos) must survive.
 void reset_state(flyx_seq* s, int anchor) {
   sync_stream(s);
-  if (s->m->offload) s->m->offload->reset_cold_driver(s);
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
   }
-  for (auto& sc : s->sconv)
-    CK(cudaMemsetAsync(sc.win, 0, FLYX_ROUND_SLOTS * sc.w_stride * sizeof(float), s->st));
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
+  }
+  for (auto& sc : s->sconv) {
+    // A paged window (class 2) is unmapped outside the executor's steps: its fresh zero comes from the
+    // allocate zeroing at the next pass's first step, not from a memset here — unless it is mapped
+    // right now (a direct hold from calibration, or a decode resident pin), when the reset zeroes it
+    // in place, exactly as the arena window was zeroed.
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+    if (!sc.paged || paged::paged_range_mapped(s->m, reinterpret_cast<uint8_t*>(sc.win), win_bytes))
+      CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
+    // Its committed host copy is the zero state too (the stream was synchronized above): else a checkpoint of the
+    // unmapped window, the next pass's pull or a decode publish's replay (bind_paged_kv) brings back the history the
+    // reset dropped.  Between passes only: a pass's own steps zero the window at position 0 (pass_hooks.cpp).
+    if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged && !s->m->paged->executor().in_pass())
+      paged::paged_zero_host_valid(s->m, sc.paged_obj_id, 0, win_bytes);
+  }
   for (auto& mt : s->meta) mt = {};
   s->rope_delta = 0;
   s->prev_pos3d_at = -1;
@@ -489,20 +556,20 @@ void check_idle(flyx_seq* s, bool recover = false) {
     for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
-  if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
   if (!recover) check_ple_io(s);
 }
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("prefill: unusable weight residency");
+  if (!s->m->deferred_expert_weights.empty()) return fail("prefill: expert weights have not been packed");
+  s->m->residency_barrier.store(nullptr);
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
-  // A pass of the shared buffers takes the session's pass_cap at most; a temporary plan's (a prefill loan's) runs as one
-  // up to what its rings hold (seq_limits' max_rows).
-  if (n <= 0 || n > p->max_rows || n > (p->loan_alloc ? s->max_pass_rows : s->pass_cap))
-    return fail("prefill chunk size out of range");
+  if (n <= 0 || n > p->max_rows) return fail("prefill chunk size out of range");
   // A snapshot prefill_snapshot asked for further back than the session's rings keep its window (seq_limits'
   // max_snap_lag): refused, never dropped (its checkpoint would hold the pass end's state).
   const int align = s->m->prefill_align;
@@ -516,22 +583,42 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   }
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
+  if (in->return_to_decode != 0 && in->return_to_decode != 1) return fail("prefill_ex: return_to_decode is not 0 or 1");
   return guarded([&] {
     check_idle(s);  // also guarantees the staging buffer is free
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
-    auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> lock(m->prefill_mu);
     if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
-    RowBufs* bufs = p->loan_alloc ? &p->loan_bufs : &m->prefill_bufs;
-    if (!p->loan_alloc) {
+    const int sub_rows = layer_major_rows_of(p);
+    if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
+        (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
+      return fail("prefill chunk size out of range for the session's cache rings");
+    if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
+      return fail("prefill: the shared buffers are laid out for smaller sub-passes");
+    s->kept_state = true;  // the pass writes the slots from here on, whatever becomes of it
+    const int64_t prefill_end = int64_t(s->position) + int64_t(n);
+    if (would_shrink_seq_demand_buffers(s, prefill_end)) {
+      sync_stream(s);
+      shrink_seq_demand_buffers(s, prefill_end);
+    }
+    ensure_seq_demand_buffers(s, prefill_end, s->st);
+    if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+      if (s->position == 0 && !m->paged->executor().in_pass()) {
+        sync_stream(s);
+        paged::trim_paged_kv_tail(m, s, prefill_end);
+      }
+      paged::ensure_active_paged_kv(m, s, prefill_end, s->st, /*lock_prefill=*/false);
+    }
+    RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
+    if (!p->owned_prefill_alloc) {
       save_prefill_owner(m);
       m->prefill_owner = nullptr;
     }
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
-    if (!p->loan_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }
@@ -571,17 +658,19 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     }
     Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
+    ps.return_to_decode = in->return_to_decode == 1;
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
-    const int sub_rows = layer_major_rows_of(p);  // 0: the pass runs as one (a temporary plan's always)
-    const int subs = sub_rows > 0 && n > sub_rows ? layer_major_subs(n, sub_rows) : 0;
+    const bool split = sub_rows > 0 && n > sub_rows;
     std::vector<int> embed_lo;
     std::vector<int32_t> sub_rows_of;  // kept alive until the copy below is done (sync_stream at the end)
     if (in->n_embeds > 0) {
       for (int i = 0; i < in->n_embeds; ++i)
         if (in->embed_rows[i] < 0 || in->embed_rows[i] >= n) return fail("prefill_ex: embed_row out of range");
       const int32_t* rows = in->embed_rows;
-      if (subs) {
+      if (split) {
+        const auto boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
+        const int subs = int(boundaries.size()) - 1;
         for (int i = 1; i < in->n_embeds; ++i)
           if (in->embed_rows[i] <= in->embed_rows[i - 1])
             return fail("prefill_ex: a layer-major pass's embed rows must ascend");
@@ -590,28 +679,39 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         int i = 0;
         for (int j = 0; j < subs; ++j) {
           embed_lo[size_t(j)] = i;
-          const int lo = layer_major_first(n, subs, j), hi = layer_major_first(n, subs, j + 1);
+          const int lo = boundaries[size_t(j)], hi = boundaries[size_t(j) + 1];
           for (; i < in->n_embeds && in->embed_rows[i] < hi; ++i) sub_rows_of[size_t(i)] = in->embed_rows[i] - lo;
         }
         embed_lo[size_t(subs)] = i;
         rows = sub_rows_of.data();
       }
       const size_t need_e = size_t(in->n_embeds) * size_t(m->hidden);
-      reserve_prefill_inputs(m, in->n_embeds, 0);
-      CK(cudaMemcpyAsync(m->prefill_embeds, in->embeds, need_e * sizeof(float), cudaMemcpyHostToDevice, s->st));
-      CK(cudaMemcpyAsync(m->prefill_embed_rows, rows, size_t(in->n_embeds) * sizeof(int32_t),
-                         cudaMemcpyHostToDevice, s->st));
-      ps.embeds = m->prefill_embeds;
-      ps.embed_rows = m->prefill_embed_rows;
+      // A vision model's plan carved them for its every row (RowBufs::in_embeds, priced with the row buffers); a
+      // model without an encoder given embeds grows the model's own (reserve_prefill_inputs).
+      float* embeds = bufs->in_embeds;
+      int32_t* embed_rows = bufs->in_embed_rows;
+      if (!embeds) {
+        reserve_prefill_inputs(m, in->n_embeds, 0);
+        embeds = m->prefill_embeds;
+        embed_rows = m->prefill_embed_rows;
+      }
+      CK(cudaMemcpyAsync(embeds, in->embeds, need_e * sizeof(float), cudaMemcpyHostToDevice, s->st));
+      CK(cudaMemcpyAsync(embed_rows, rows, size_t(in->n_embeds) * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
+      ps.embeds = embeds;
+      ps.embed_rows = embed_rows;
       ps.n_embeds = in->n_embeds;
-      if (subs) ps.embed_lo = embed_lo.data();
+      if (split) ps.embed_lo = embed_lo.data();
     }
     bool pages_flushed = false;
     ps.pages_flushed = &pages_flushed;
     std::vector<int32_t> pos3d_host;  // kept alive until sync_stream(s) below
     if (in->pos_3d) {
       const size_t need_p = size_t(n) * 6;  // [pos_3d (3*n) | mtp_pos_3d (3*n)]
-      reserve_prefill_inputs(m, 0, n);
+      int32_t* pos3d = bufs->in_pos3d;  // as the embeds above
+      if (!pos3d) {
+        reserve_prefill_inputs(m, 0, n);
+        pos3d = m->prefill_pos3d;
+      }
       pos3d_host.resize(need_p);
       std::memcpy(pos3d_host.data(), in->pos_3d, size_t(n) * 3 * sizeof(int32_t));
       int32_t* mtp_p = pos3d_host.data() + size_t(n) * 3;
@@ -624,9 +724,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         mtp_p[0] = mtp_p[1] = mtp_p[2] = prev;
       }
       if (n > 1) std::memcpy(mtp_p + 3, in->pos_3d, size_t(n - 1) * 3 * sizeof(int32_t));
-      CK(cudaMemcpyAsync(m->prefill_pos3d, pos3d_host.data(), need_p * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
-      ps.pos_3d = m->prefill_pos3d;
-      ps.mtp_pos_3d = m->prefill_pos3d + size_t(n) * 3;
+      CK(cudaMemcpyAsync(pos3d, pos3d_host.data(), need_p * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
+      ps.pos_3d = pos3d;
+      ps.mtp_pos_3d = pos3d + size_t(n) * 3;
     }
     // A prefill reads the caches through the stagings: the copy at home in host memory.
     s->copy_home(false);
@@ -701,34 +801,29 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       check_ple_io(s);
     }
     CK(cudaGetLastError());
-    // The prompt's end ranks the experts, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
-    if (sample_last && m->offload) {
-      lock.unlock();
-      if (reads.owns_lock()) reads.unlock();
-      if (s->bus_bill) s->bus_bill->mark(s);
-      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves; a
-      // limit at the context's end is the one a request naming none gets (-1), while context_room still caps decode
-      // rows when the prompt already approaches max_ctx.
-      const int context_room = std::max(0, s->max_ctx - s->position);
-      const int decode_limit = sample->limit >= s->max_ctx ? -1 : std::max(0, sample->limit - s->position);
-      m->offload->finish_prompt(s->st, decode_limit, context_room);
-      if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
-    }
     return 0;
   });
 }
 
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
+  std::unique_lock residency(s->m->residency_mu, std::defer_lock);
+  const bool exact = s->m->skeleton_mode || !s->m->opt.layer_residency.empty();
+  if (exact) residency.lock();
   if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
-    if (!s->m->offload) return 1;  // no barrier: nothing here moves residency
-    return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
+    if (exact) {
+      if (s->m->open_requests != 1 || !s->residency_request_open || s->m->residency_failed) return 1;
+      s->m->residency_barrier.store(s);
+      return 0;
+    }
+    return 1;  // no barrier: nothing here moves residency
   }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
   return guarded([&] {
+    if (exact && (begin != 0) == s->residency_request_open)
+      return fail("request_boundary: duplicate request begin or end");
     if (begin && s->m->opt.bus_bill) {
-      const auto* o = s->m->offload.get();
-      const uint32_t path = !o ? 0 : o->maps_experts() ? (o->hybrid() ? 2 : 1) : o->experts() ? 3 : 0;
+      const uint32_t path = paged::has_paged_weights(s->m) ? (s->m->cpu_workers() ? 2u : 1u) : 0u;
       const int hosted = int(std::count_if(s->kv.begin(), s->kv.end(), [](const KvBuf& b) { return b.copy_hosted; }));
       s->bus_bill = std::make_unique<BusBill>(s->m, s->m->opt.bus_bill, path, hosted);
       s->bus_bill->take_open_maintenance(s->open_maintenance);
@@ -737,7 +832,14 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       if (!begin) s->bus_bill->end_decode();
       s->bus_bill->mark(s);
     }
-    if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
+    paged::profile_request_boundary(s->m, s, s->st, begin != 0);
+    s->expert_probe_rounds = 0;
+    if (exact) {
+      s->m->residency_barrier.store(nullptr);
+      s->residency_request_open = begin != 0;
+      if (begin) ++s->m->open_requests;
+      else if (s->m->open_requests) --s->m->open_requests;
+    }
     if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     if (!begin && s->bus_bill) {
       s->bus_bill->publish(s->m->verbose);
@@ -761,8 +863,32 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
   if (!m || !out || experts_per_layer < -1)
     return fail("set_expert_residency: a null model or result, or a count below -1 (the query)");
   *out = {};
-  if (!m->offload) return 2;  // every expert resident: nothing mapped to move
-  return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
+  return 2;
+}
+
+int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
+                                flyx_residency_cost* out) {
+  if (!m || !out || (n_layers && !experts_per_layer))
+    return fail("set_expert_residency_layers: a null model, result or count array");
+  *out = {};
+  flyx_residency_abilities abilities{};
+  if (const int rc = residency_abilities(m, &abilities)) return rc;
+  if (!abilities.can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT]) return 2;
+  if (!n_layers) return 0;
+  if (n_layers + 2 != abilities.layer_count) return fail("set_expert_residency_layers: wrong target layer count");
+  std::vector<flyx_layer_residency> target(abilities.layer_count);
+  if (const int rc = layer_residency(m, nullptr, abilities.layer_count, target.data(), nullptr)) return rc;
+  for (uint32_t l = 0; l < n_layers; ++l) target[l + 1].resident_experts = experts_per_layer[l];
+  flyx_layer_residency_cost cost{};
+  if (const int rc = layer_residency(m, target.data(), abilities.layer_count, nullptr, &cost)) return rc;
+  // Startup measures remapped pages, including evictions with a pinned mirror.
+  const auto& down = cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT];
+  const auto& up = cost.to_device[FLYX_WEIGHT_ROUTED_EXPERT];
+  out->bytes = down.backing_bytes + up.backing_bytes;
+  out->pages = uint32_t(out->bytes / vmm_granularity());
+  out->ms = cost.ms;
+  out->host_materialize_ms = down.host_materialize_ms;
+  return 0;
 }
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
@@ -779,14 +905,8 @@ int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
   });
 }
 
-int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out) {
-  if (!m || !out || n_out <= 0 || rows <= 0 || !m->offload) return 0;
-  int32_t n = 0;
-  guarded([&] {
-    n = m->offload->expert_cold_routes(rows, out, n_out);
-    return 0;
-  });
-  return n;
+int32_t expert_cold_routes(flyx_bmodel* /*m*/, int32_t /*rows*/, double* /*out*/, int32_t /*n_out*/) {
+  return 0;
 }
 
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample) {
@@ -1026,6 +1146,50 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       }
     } own_mem, stage_mem;
 
+    // On unified paged models (2 MiB VMM granules at pieces_floor() instead of monolithic cudaMalloc at
+    // kPagedFloor), allocate transient vision scratch as VMM granules (reusing idle device_pool() handles
+    // and trimming temporary growth back to the driver on exit) so VRAM-filling MoE models never hit a
+    // spurious WDDM kPagedFloor OOM when hundreds of MiB remain above pieces_floor().
+    struct VmmVisionGuard {
+      VmmDemandBuf buf;
+      paged::PagePool* pool = nullptr;
+      size_t prev_free = 0;
+      void* alloc(paged::PagePool* p, size_t bytes) {
+        release();
+        if (bytes == 0) return nullptr;
+        const size_t gran = p ? p->granule() : vmm_granularity();
+        const size_t need = (bytes + gran - 1) / gran * gran;
+        const size_t pooled = p ? p->free_bytes() : 0;
+        const size_t pool_add = need > pooled ? (need - pooled) : 0;
+        const bool pool_fits =
+            p && (p->cap_bytes() == std::numeric_limits<size_t>::max() ||
+                  p->created_bytes() + pool_add <= p->cap_bytes());
+        const size_t from_driver = pool_fits ? pool_add : need;
+        if (from_driver > 0) device_room(from_driver, pieces_floor());
+        pool = pool_fits ? p : nullptr;
+        prev_free = pool ? pool->free_bytes() : 0;
+        void* base = buf.reserve(-1, need, nullptr, "vision_scratch", pool);
+        try {
+          buf.ensure(need);
+        } catch (...) {
+          release();
+          throw;
+        }
+        return base;
+      }
+      void release() noexcept {
+        buf.release();
+        if (pool) {
+          try {
+            pool->trim(prev_free);
+          } catch (...) {
+          }
+          pool = nullptr;
+        }
+      }
+      ~VmmVisionGuard() { release(); }
+    } vmm_mem;
+
     struct EventGuard {
       cudaEvent_t ev = nullptr;
       ~EventGuard() {
@@ -1087,6 +1251,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       borrowed = true;
     };
 
+    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
+    const size_t base_aligned = (base_bytes + 255) & ~size_t(255);
     if (prefill_base && m->prefill_bytes >= base_bytes) {
       claim_prefill();
       if (!host_lins.empty()) {
@@ -1098,20 +1264,46 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           n_slots = 1;
         }
       }
+    } else if (use_paged_vmm) {
+      paged::PagePool* pool = &m->paged->device_pool();
+      if (!host_lins.empty()) {
+        try {
+          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + 2 * slot_stride));
+          stage_base = arena + base_aligned;
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + slot_stride));
+          stage_base = arena + base_aligned;
+          n_slots = 1;
+        }
+      } else {
+        arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_bytes));
+      }
     } else {
       own_mem.ptr = device_malloc(base_bytes);
       arena = static_cast<unsigned char*>(own_mem.ptr);
     }
 
     if (!host_lins.empty() && n_slots == 0) {
-      try {
-        stage_mem.ptr = device_malloc(2 * slot_stride);
-        stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-        n_slots = 2;
-      } catch (const OutOfDeviceMemory&) {
-        stage_mem.ptr = device_malloc(slot_stride);
-        stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-        n_slots = 1;
+      if (use_paged_vmm) {
+        paged::PagePool* pool = &m->paged->device_pool();
+        try {
+          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, 2 * slot_stride));
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, slot_stride));
+          n_slots = 1;
+        }
+      } else {
+        try {
+          stage_mem.ptr = device_malloc(2 * slot_stride);
+          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          stage_mem.ptr = device_malloc(slot_stride);
+          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
+          n_slots = 1;
+        }
       }
     }
 
@@ -1592,13 +1784,20 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
       std::lock_guard<std::mutex> lock(m->prefill_mu);
       if (m->prefill_va || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
-    const size_t spare = device_spare(kPagedFloor), gran = vmm_granularity();
+    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
+    const size_t gran = use_paged_vmm ? m->paged->device_pool().granule() : vmm_granularity();
+    const size_t pooled = use_paged_vmm ? m->paged->device_pool().free_bytes() : 0;
+    const size_t spare = device_spare(use_paged_vmm ? pieces_floor() : kPagedFloor) + pooled;
     auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
     auto fits = [&](int patches) {
       const int N = patches + class_rows;
       const VisionArena arena = size_vision_arena(p, N, patches);
       const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
       if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
+      if (use_paged_vmm) {
+        const size_t total = slot > 0 ? (((base + 255) & ~size_t(255)) + slot) : base;
+        return pages(total) <= spare;
+      }
       return pages(base) + pages(slot) <= spare;
     };
     int lo = 0, hi = p->max_rows;  // fits(lo); 0: none
@@ -1647,6 +1846,22 @@ int flyx_seq::rewind_floor() const {
 // rounds in flight move it on by at most their rows), the last at most their rows plus this round's further.
 int flyx_seq::strata_phase(int rows) const {
   using namespace flyx::cuda;
+  bool has_paged_draft = false, any_active_paged_draft = false;
+  for (const KvBuf& kb : kv) {
+    if (kb.paged_draft_id >= 0) {
+      has_paged_draft = true;
+      if (kb.kq != nullptr) any_active_paged_draft = true;
+    }
+  }
+  if (has_paged_draft) {
+    if (!any_active_paged_draft) return kStrataNone;
+    if (m->opt.kernels.strata_from > 0 && page_layers.empty()) {
+      if (position >= m->opt.kernels.strata_from) return kStrataAll;
+      const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
+      return last < m->opt.kernels.strata_from ? kStrataNone : kStrataBoth;
+    }
+    return kStrataAll;
+  }
   if (kv_method != FLYX_KV_STRATA) return kStrataNone;
   if (position >= strata_from) return kStrataAll;
   const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
@@ -1751,7 +1966,11 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
   r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
-  if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
+  if (s->m->cpu_workers()) {
+    ensure_seq_hybrid_box(s->m, s);
+    r->ps.v.b.hybrid_box = s->own.hybrid_box;
+  }
+  if (const HybridPool* pool = s->m->cpu_workers()) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
     r->hybrid_arm[0] = pool->revision(1);
@@ -1762,7 +1981,7 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
                                 int(HybridPool::plain_arm(r->hybrid_arm[1])) << 1);
       r->key.second |= int(ps.hybrid_plain & classes) << 6;
     }
-    if (s->m->offload->has_hybrid_down()) {
+    if (s->m->hybrid_down()) {
       ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r->hybrid_arm[0])) |
                                 int(HybridPool::down_arm(r->hybrid_arm[1])) << 1) &
                                ~int(ps.hybrid_plain));
@@ -1784,9 +2003,9 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   RoundPass r{Pass{p, s, p->width + 1, true, false, certified(s, g), penalized(g)}, {}, 0};
   r.policy = policy;
   r.ps.relaxed = p->width > 0 && relaxed(g);
-  r.ps.v = rows_of(s);
   if (flat && p->adaptive()) at_checkpoint(&r, p);
   shape_round(&r, s, prefill_locked);
+  r.ps.v = rows_of(s);
   return r;
 }
 
@@ -1799,7 +2018,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
 bool stops_on_device(const flyx_seq* s, const flyx_plan* p) {
 #if CUDART_VERSION >= 12040
   return p->adaptive() && s->m->allows_graphs() && s->graphs && !s->stop_graph_failed && s->page_layers.empty() &&
-         s->ple_stages.empty();
+         s->ple_stages.empty() && !s->m->paged_any_pageable_decode;
 #else
   (void)s;
   (void)p;
@@ -2004,13 +2223,9 @@ bool capture_adaptive_graph(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaG
 }
 #endif
 
-// A flat round's graph (r: a round as it runs, at one width): a split round's where the model's
-// offload runs no graph whole.
+// A flat round's graph (r: a round as it runs, at one width).
 GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
-  if (!s->m->allows_graphs()) {
-    SplitRound split;
-    return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};
-  }
+  if (!s->m->allows_graphs()) return {};
   // As launch: a conditional canvas pass the driver refuses, or whose body it does not give, counted inline.
   for (;;) {
     Captured c;
@@ -2033,7 +2248,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
   r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
-  if (s->m->offload && s->m->offload->has_hybrid_down()) r.ps.hybrid_down = 3;
+  if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (stops_on_device(s, p)) {
     Captured c;
@@ -2078,6 +2293,16 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
+  if (!s->m->deferred_expert_weights.empty()) return fail("launch: expert weights have not been packed");
+  // Decode rounds (and captured CUDA graphs) require fixed-VA resident/host_read pointers: never enter a decode
+  // round while a prefill plan (phase 0) is active, or with migrated paged weights under any non-decode plan.
+  if (s->m->paged && s->m->paged->has_plan()) {
+    const uint32_t active_phase = s->m->paged->plan_phase();
+    if (active_phase == 0u || (paged::has_paged_weights(s->m) && active_phase != 1u)) {
+      return fail("launch: decode round refused because active resource plan phase is " +
+                  std::to_string(active_phase) + " (expected phase 1 decode plan)");
+    }
+  }
   const int rows = p->width + 1;
   // A wide round's strata attention goes 16 rows at a time as a chain's rows (shift_params): a tree's rows past 16
   // read every position exactly.
@@ -2101,20 +2326,49 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   });
 }
 
+// A round whose paged planes the live plan backs with neither device pages nor host reads (paged::paged_round_backed: an
+// OWNER's planes under a plan published for another session) would address unmapped VA and lose the context: refused
+// before submit_round changes anything of the sequence or queues any work.  Kept per plan publish (backing_epoch).
+static int refuse_unbacked_round(flyx_seq* s, const char* what, int rows = 1) {
+  std::string why;
+  if (paged::paged_round_backed(s->m, s, &why, rows)) return 0;
+  return guarded([&] { return fail(std::string(what) + ": " + why); });
+}
+
 // A callback that fails after preflight is observed by ready/read, including when more
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
-static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
+static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
-    if (s->m->offload) {
-      if (take_cold) s->m->offload->take_cold_error(s);
-      // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
-      // held yet: they take it alone).
-      s->m->offload->start_rounds(s->st);
+    s->kept_state = true;  // the round writes rows from its position on, before read_result moves the position
+    const int64_t est_round_end =
+        int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(std::max(p->width + 1, 1));
+    // Load-time phase-2 startup probes (round_dispatch, graph_capture) can launch a decode round
+    // on a fresh scratch sequence without a preceding prefill pass. Ensure direct KV/ShortConv
+    // holds are mapped before the round touches their fixed VAs; seq_free releases them on exit.
+    if (s->m->paged && s->m->paged->has_plan()) {
+      if (s->m->paged->plan_phase() == 2u && !paged::has_paged_weights(s->m)) {
+        // Under prefill_mu, as launch() maps them and seq_free's drain gives holds back: launch_serial_batch reaches
+        // here with no other mapping, and the holds are the model's (PagedRuntime), not this sequence's.  No caller
+        // holds prefill_mu here (launch released its own; the batch takes it later, after the expert page lock).
+        std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+        paged::ensure_direct_kv_mapped(s->m, s, s->st, est_round_end);
+      } else if (s->m->paged->plan_phase() == 1u) {
+        paged::ensure_active_paged_kv(s->m, s, est_round_end, s->st, /*lock_prefill=*/true);
+        paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
+        if (s->position == 0 && s->pending.empty()) {
+          for (const ShortConvBuf& sc : s->sconv) {
+            if (!sc.paged || sc.paged_obj_id < 0 || !sc.win) continue;
+            const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+            if (win_bytes > 0 && s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes)) {
+              CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
+            }
+          }
+        }
+      }
     }
-    auto reads = s->m->offload ? s->m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
     // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).
     const bool shared = s->uses_shared_prefill();
@@ -2133,21 +2387,28 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     RoundPass r = round_pass(p, s, g, shared, !device_stops);
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
+    const int64_t exact_round_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(ps.rows);
+    ensure_seq_demand_buffers(s, exact_round_end, s->st);
+    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/!shared);
+    }
+    flyx::cuda::audit::step("round", 0, ps.rows);
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
     // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
     auto wake = [&] {
-      if (!s->m->offload) return;
+      auto* pool = s->m->cpu_workers();
+      if (!pool) return;
       const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
-      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+      pool->wake((ps.hybrid_plain & classes) != classes);
     };
     wake();
     const auto& key = r.key;
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
-    const uint64_t ggen = s->m->offload ? s->m->offload->gather_gen() : 0;
+    const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode;
+    const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
@@ -2168,27 +2429,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     };
     const bool missing = it == s->graph.end();
     const auto capture_start = std::chrono::steady_clock::now();
+    auto record_capture_time = [&](auto start) {
+      p->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+      p->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - start)
+                                                   .count()),
+                                      std::memory_order_relaxed);
+    };
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
-    if (it == s->graph.end() && s->graphs && s->seq_no >= s->graph_retry && !s->m->allows_graphs() && !page_exact) {
-      auto split = std::make_shared<SplitRound>();
-      if (split->capture(ps, prefix)) {
-        const GraphSize size = split->size();
-        plan_counted(p->m, p, size.bytes);
-        if (!make_graph_room(s, size.bytes)) {
-          s->graph_retry = s->seq_no + kGraphRecent;
-        } else if (split->instantiate()) {
-          it = s->graph.emplace(key, flyx_seq::RoundGraph{nullptr, prefix, size.bytes, 0, std::move(split), ggen}).first;
-          s->graph_held += size.bytes;
-          note_graph(s, size);
-          say_graph(s->m, "split round", ps.rows, key.second, size);
-        } else {
-          s->graphs = false;
-        }
-      } else {
-        s->graphs = false;
-      }
-    }
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
       // A driver that refuses DV's conditional canvas pass (dv_context_unless_noop), in the capture or the
@@ -2225,7 +2474,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
                            double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else if (instantiate(c, &exec)) {
-            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, nullptr, ggen}).first;
+            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen}).first;
             s->graph_held += size.bytes;
             note_graph(s, size);
             say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
@@ -2247,18 +2496,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
           if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
         }
       }
-      auto* model = const_cast<flyx_bmodel*>(s->m);
-      model->graph_captures.fetch_add(1, std::memory_order_relaxed);
-      model->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                     std::chrono::steady_clock::now() - capture_started)
-                                                     .count()),
-                                        std::memory_order_relaxed);
+      record_capture_time(capture_started);
     }
     if (missing && it != s->graph.end() && s->hybrid_timing) {
       // The per-token hybrid prices its probes from zero by what their graph costs to capture.
       const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                                             capture_start).count();
-      s->m->offload->hybrid()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
+      s->m->cpu_workers()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
     }
     if (it == s->graph.end() && p->adaptive() && r.flat < 0) {
       // Eagerly, with nothing to stop it on the device: flat at its policy's checkpoint, shaped for those rows before
@@ -2276,11 +2520,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       CK(cudaEventRecord(timed->begin, s->st));
     }
     if (it != s->graph.end()) {
-      if (it->second.split) {
-        it->second.split->launch(ps);
-        copy_ring(s);
+      const auto submit = [&] { CK(cudaGraphLaunch(it->second.exec, s->st)); };
+      if (s->startup_graph_submit_ms) {
+        const auto start = std::chrono::steady_clock::now();
+        submit();
+        *s->startup_graph_submit_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       } else {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        submit();
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
@@ -2293,7 +2540,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
     if (s->bus_bill) s->bus_bill->submitted(ps);
-    if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
     CK(cudaGetLastError());
     return 0;
@@ -2301,8 +2547,324 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
 }
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (!s) return no_sequence("launch");
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("launch: unusable weight residency");
+  s->m->residency_barrier.store(nullptr);
   if (const int rc = validate_round(p, s, g)) return rc;
+  // During load-time VA reservation (phase 2, before publish_decode_resource_plan pins resident decode KV),
+  // calibration/startup-probe sequences that launch a decode round directly (e.g. startup_measure_graph_capture,
+  // round_dispatch) have ObjectTable-bound KV/ShortConv fixed VAs with no physical pages yet: map them directly
+  // for the probe sequence (released on seq_free).
+  const int round_rows = std::max(p->width + 1, 1);
+  const int64_t active_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(round_rows);
+  if (s->m->paged && (s->m->paged->plan_phase() == 2u || s->m->paged->plan_phase() == 3u)) {
+    try {
+      std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+      paged::ensure_direct_kv_mapped(s->m, s, s->st, active_end);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "launch: ");
+    }
+  } else if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+    try {
+      paged::ensure_active_paged_kv(s->m, s, active_end, s->st, /*lock_prefill=*/true);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "launch: ");
+    }
+  }
+  try {
+    ensure_seq_demand_buffers(s, active_end, s->st);
+  } catch (const std::exception& e) {
+    return fail_exception(e, "launch: ");
+  }
+  if (const int rc = refuse_unbacked_round(s, "launch", round_rows)) return rc;
   return submit_round(p, s, g);
+}
+
+int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req, flyx_startup_stages_result& out,
+                              flyx_startup_clock_sample_fn record, void* clock_context) {
+  out = {};
+  return guarded([&] {
+    const auto host_embedding = [&](const EmbedBlock& embed) { return embed.host; };
+    if (req.force_round == FLYX_STARTUP_PASS_PLACEMENT) {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size())
+        return fail("startup pass placement: missing embedding block");
+      const auto* embed = std::get_if<EmbedBlock>(&m->blocks[size_t(req.block_index)]);
+      if (!embed) return fail("startup pass placement: unexpected block kind");
+      m->startup_cold_probes = true;
+      out.ok = 1;
+      out.block_min_ms = host_embedding(*embed) ? 0 : 1;
+      out.block_max_ms = 1;
+      return 0;
+    }
+    if (req.force_round == FLYX_STARTUP_WIDTH_ROOM) {
+      m->startup_cold_probes = true;
+      const auto [required, available] = startup_prefill_room(m, req.rows);
+      // WIDTH_ROOM returns byte counts in the storage the timing fields use.
+      out.block_min_ms = std::bit_cast<double>(required);
+      out.block_max_ms = std::bit_cast<double>(available);
+      out.ok = 1;
+      return 0;
+    }
+    if (req.force_round == FLYX_STARTUP_ROW_BUFFERS) {
+      if (req.rows <= 0 || req.rows > m->prefill_launch_rows) return fail("startup row buffers: illegal width");
+      using Clock = std::chrono::steady_clock;
+      auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      };
+      size_t free_before = 0, free_after = 0, total = 0;
+      CK(cudaMemGetInfo(&free_before, &total));
+      std::snprintf(out.stages[0].stage_id, sizeof(out.stages[0].stage_id), "row_buffer_alloc_ms");
+      std::snprintf(out.stages[1].stage_id, sizeof(out.stages[1].stage_id), "row_buffer_free_ms");
+      const int repeats = std::max(3, req.repeats);
+      for (int rep = 0; rep < repeats; ++rep) {
+        flyx_plan probe{};
+        const auto start = Clock::now();
+        const int rc = alloc_prefill_buffers(m, &probe, req.rows);
+        if (rc != 0) {
+          out.vram_skipped = rc == FLYX_ERR_OOM;
+          return rc;
+        }
+        const double alloc_ms = elapsed(start);
+        const auto allocated = Clock::now();
+        free_prefill_buffers(m, &probe);
+        const double free_ms = elapsed(allocated);
+        const double times[] = {alloc_ms, free_ms};
+        for (size_t i = 0; i < std::size(times); ++i) {
+          auto& stage = out.stages[i];
+          stage.min_ms = rep == 0 ? times[i] : std::min(stage.min_ms, times[i]);
+          stage.max_ms = std::max(stage.max_ms, times[i]);
+          ++stage.sample_count;
+        }
+      }
+      CK(cudaMemGetInfo(&free_after, &total));
+      out.sum_min_ms = std::bit_cast<double>(uint64_t(free_before));
+      out.sum_max_ms = std::bit_cast<double>(uint64_t(free_after));
+      out.ok = 1;
+      out.n_stages = 2;
+      out.sample_count = repeats;
+      return 0;
+    }
+    m->startup_cold_probes = true;
+    const auto read_clocks = [&] { return record ? device_clocks() : flyx_startup_gpu_clocks{-1, -1}; };
+    const auto record_clocks = [&](const char* stage, double ms, flyx_startup_gpu_clocks before,
+                                   flyx_startup_gpu_clocks after) {
+      if (!record) return;
+      flyx_startup_clock_sample sample{before, after, ms, ms, {}, 1};
+      std::snprintf(sample.stage_id, sizeof(sample.stage_id), "%s", stage);
+      record(clock_context, &sample);
+    };
+    const int repeats = std::max(3, req.repeats);
+    const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
+    const bool full_graph = req.force_round == interfaces::startup_decode_graph;
+    if (full_graph && (req.rows != 1 || req.context_pos < 0 ||
+                       req.context_pos > INT32_MAX - FLYX_MAX_ROWS || !m->allows_graphs() || m->cpu_dispatch() ||
+                       m->has_certified_head))
+      return fail("startup decode graph: requires a resident plain graph");
+    const bool round = dispatch || full_graph || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
+                       (req.force_round == FLYX_STARTUP_PASS_EMBED && req.context_pos != 0);
+    const int cap = full_graph ? req.context_pos + FLYX_MAX_ROWS
+                               : std::max(round ? req.rows + FLYX_MAX_ROWS : FLYX_MAX_ROWS, repeats + 64);
+    flyx_seq* raw = nullptr;
+    if (const int rc = seq_new(m, cap, &raw); rc != 0) return rc;
+    std::unique_ptr<flyx_seq, decltype(&seq_free)> seq(raw, seq_free);
+    flyx_seq* s = seq.get();
+    flyx_gen_params sample{};
+    auto add_sample = [&](int i, const char* id, double ms, int rep) {
+      auto& dst = out.stages[i];
+      if (rep == 0) {
+        std::snprintf(dst.stage_id, sizeof(dst.stage_id), "%s", id);
+        dst.min_ms = dst.max_ms = ms;
+      } else {
+        dst.min_ms = std::min(dst.min_ms, ms);
+        dst.max_ms = std::max(dst.max_ms, ms);
+      }
+      ++dst.sample_count;
+      out.n_stages = std::max(out.n_stages, i + 1);
+    };
+    if (dispatch || full_graph) {
+      // Startup owns the model while this private sequence captures. Its
+      // captures should not appear in the serving counters.
+      struct CaptureCounters {
+        explicit CaptureCounters(flyx_bmodel& m)
+            : model(m), count(m.graph_captures.load(std::memory_order_relaxed)),
+              ns(m.graph_capture_ns.load(std::memory_order_relaxed)) {}
+        flyx_bmodel& model;
+        uint64_t count;
+        uint64_t ns;
+        ~CaptureCounters() {
+          model.graph_captures.store(count, std::memory_order_relaxed);
+          model.graph_capture_ns.store(ns, std::memory_order_relaxed);
+        }
+      };
+      const CaptureCounters captures_before(*m);
+      flyx_plan* plain = nullptr;
+      {
+        std::lock_guard lock(m->graph_mu);
+        for (const auto& [p, graphs] : m->round_graphs) {
+          if (p && p->phase == FLYX_PHASE_ROUND && p->width == 0 && !p->tree) {
+            plain = const_cast<flyx_plan*>(p);
+            break;
+          }
+        }
+      }
+      if (!plain) return fail("startup pass probe: no plain round plan");
+      using Clock = std::chrono::steady_clock;
+      struct ReplayEvents {
+        cudaEvent_t begin = nullptr, end = nullptr;
+        ~ReplayEvents() {
+          if (begin) cudaEventDestroy(begin);
+          if (end) cudaEventDestroy(end);
+        }
+      };
+      ReplayEvents replay;
+      if (full_graph) {
+        CK(create_event_flags(&replay.begin, cudaEventDefault));
+        CK(create_event_flags(&replay.end, cudaEventDefault));
+      }
+      const auto warm_end = Clock::now() + std::chrono::milliseconds(200);
+      for (int i = -32; i < repeats; ++i) {
+        flyx_round_result token{};
+        if (full_graph) {
+          // The private sequence supplies initialized KV at the requested span.
+          // Reset the anchor outside the measured interval. Events bracket
+          // the real graph launch and ring publication without timing how
+          // long the operating system takes to reschedule a waiting host.
+          set_params(s, req.context_pos, 0, s->round);
+          CK(cudaStreamSynchronize(s->st));
+          const uint64_t captures = s->graph_stats.captured;
+          const uint64_t uncaptured = s->graph_stats.without_graph;
+          const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+          if (i >= 0) CK(cudaEventRecord(replay.begin, s->st));
+          if (const int status = launch(plain, s, &sample); status != 0) return status;
+          if (i >= 0) {
+            CK(cudaEventRecord(replay.end, s->st));
+            CK(cudaEventSynchronize(replay.end));
+          }
+          const auto read_begin = Clock::now();
+          if (const int status = read_result(s, &token); status != 0) return status;
+          const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_begin).count();
+          if (s->graph_stats.without_graph != uncaptured || token.n_tokens != 1)
+            return fail("startup decode graph: plain round did not replay");
+          if (i < 0) {
+            if (Clock::now() >= warm_end) i = -1;
+            continue;
+          }
+          if (s->graph_stats.captured != captures)
+            return fail("startup decode graph: capture entered measured replay");
+          float replay_ms = 0;
+          CK(cudaEventElapsedTime(&replay_ms, replay.begin, replay.end));
+          add_sample(0, "decode_graph", replay_ms + read_ms, i);
+          record_clocks("decode_graph", replay_ms + read_ms, before, read_clocks());
+          continue;
+        }
+        double submit_ms = -1;
+        const uint64_t cap_before = m->graph_captures.load(std::memory_order_relaxed);
+        const uint64_t ns_before = m->graph_capture_ns.load(std::memory_order_relaxed);
+        const auto before = i >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+        s->startup_graph_submit_ms = &submit_ms;
+        const int rc = launch(plain, s, &sample);
+        s->startup_graph_submit_ms = nullptr;
+        const uint64_t cap_delta = m->graph_captures.load(std::memory_order_relaxed) - cap_before;
+        const uint64_t ns_delta = m->graph_capture_ns.load(std::memory_order_relaxed) - ns_before;
+        if (cap_delta > 0) m->graph_captures.fetch_sub(cap_delta, std::memory_order_relaxed);
+        if (ns_delta > 0) m->graph_capture_ns.fetch_sub(ns_delta, std::memory_order_relaxed);
+        if (rc != 0) return rc;
+        if (submit_ms < 0) return fail("startup pass probe: plain round graph did not replay");
+        if (i < 0) {
+          if (const int status = read_result(s, &token); status != 0) return status;
+          if (Clock::now() >= warm_end) i = -1;
+          continue;
+        }
+        // The kernels finish outside the host timing interval. Time the actual
+        // result read on its completed event, including synchronization and publication to the caller.
+        CK(cudaEventSynchronize(s->ev[s->seq_no % kRing]));
+        const auto begin = Clock::now();
+        if (const int status = read_result(s, &token); status != 0) return status;
+        const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        add_sample(0, "dispatch", submit_ms + read_ms, i);
+        record_clocks("dispatch", submit_ms + read_ms, before, read_clocks());
+      }
+    } else {
+      if (req.block_index < 0 || size_t(req.block_index) >= m->blocks.size() || req.rows <= 0)
+        return fail("startup pass probe: invalid block or rows");
+      const Block& block = m->blocks[size_t(req.block_index)];
+      const bool embed = req.force_round == FLYX_STARTUP_PASS_EMBED;
+      if (embed ? !std::holds_alternative<EmbedBlock>(block) : !std::holds_alternative<HeadBlock>(block))
+        return fail("startup pass probe: unexpected block kind");
+      RowBufs prefill_rows{};
+      RowBufs wide_round_rows{};
+      if (req.rows > 1 && (round || !embed)) wide_round_rows = alloc_probe_round_rows(m, req.rows, s);
+      if (embed && !round) {
+        // A standalone embedding reads tokens and writes residual rows. It
+        // needs no layer scratch or changes to the serving prefill workspace.
+        prefill_rows.tokens = s->alloc<int>(size_t(req.rows));
+        prefill_rows.x = s->alloc<float>(size_t(req.rows) * m->hidden);
+        prefill_rows.h = s->alloc<float>(size_t(req.rows) * m->hidden);
+        const auto& emb = std::get<EmbedBlock>(block);
+        std::vector<int> tokens(size_t(req.rows));
+        for (int r = 0; r < req.rows; ++r) tokens[size_t(r)] = r % emb.vocab;
+        CK(cudaMemcpyAsync(prefill_rows.tokens, tokens.data(), tokens.size() * sizeof(int),
+                           cudaMemcpyHostToDevice, s->st));
+        CK(cudaStreamSynchronize(s->st));
+      }
+      flyx_plan plan{};
+      plan.m = m;
+      plan.phase = round ? FLYX_PHASE_ROUND : FLYX_PHASE_PREFILL;
+      plan.width = round ? req.rows - 1 : 0;
+      const bool last_only = !round && req.rows == 1;
+      Pass pass{&plan, s, req.rows, round, last_only, !embed && certified(s, &sample)};
+      RowBufs* buffers = embed && !round ? &prefill_rows : (req.rows > 1 ? &wide_round_rows : nullptr);
+      pass.v = rows_of(s, buffers);
+      pass.v.L.round_rows = round;
+      const bool host_embed = embed && host_embedding(std::get<EmbedBlock>(block));
+      set_gen(s, &sample);
+      struct Markers {
+        std::array<cudaEvent_t, 7> events{};
+        std::array<const char*, 7> names{};
+        size_t used = 0;
+        ~Markers() { for (auto e : events) if (e) cudaEventDestroy(e); }
+        static void mark(void* ctx, const char* name, cudaStream_t st) {
+          auto& self = *static_cast<Markers*>(ctx);
+          self.names.at(self.used) = name;
+          CK(cudaEventRecord(self.events.at(self.used++), st));
+        }
+      } markers;
+      for (auto& event : markers.events) CK(create_event_flags(&event, cudaEventDefault));
+      pass.stage_probe = {&Markers::mark, &markers};
+      const auto mark = [&](const char* name) { probe_stage(pass, name, s->st); };
+      const auto run = [&] {
+        if (embed) mark(host_embed ? "embed_host" : "embed_device");
+        run_node(pass, {FLYX_NODE_RUN, req.block_index, last_only ? 1 : 0, 0}, &block);
+        if (!embed) {
+          mark(round ? "accept" : "prefill_finish");
+          if (round) run_node(pass, {FLYX_NODE_ACCEPT, -1, 0, 0}, nullptr);
+          else prefill_done(s->P, req.rows, pass.v.b.choice, 1, s->ring_dev, s->G, s->reply, s->st);
+          mark("ring_publish");
+          copy_ring(s, round);
+        }
+        mark("end");
+      };
+      for (int rep = -1; rep < repeats; ++rep) {
+        markers.used = 0;
+        set_params(s, 0, 0, 0);
+        const auto before = rep >= 0 ? read_clocks() : flyx_startup_gpu_clocks{-1, -1};
+        run();
+        CK(cudaEventSynchronize(markers.events[markers.used - 1]));
+        if (rep < 0) continue;
+        const auto after = read_clocks();
+        for (size_t j = 1; j < markers.used; ++j) {
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, markers.events[j - 1], markers.events[j]));
+          add_sample(int(j - 1), markers.names[j - 1], ms, rep);
+          record_clocks(markers.names[j - 1], ms, before, after);
+        }
+      }
+    }
+    out.sample_count = repeats;
+    out.ok = 1;
+    return 0;
+  });
 }
 
 // ---- rounds of several sequences ---------------------------------------------------------------------
@@ -2358,24 +2920,41 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   }
   if (n == 1) return launch(plans[0], seqs[0], gens[0]);
   flyx_bmodel* m = seqs[0]->m;
+  std::shared_lock residency(m->residency_mu);
+  if (m->residency_failed) return fail("launch_batch: unusable weight residency");
+  m->residency_barrier.store(nullptr);
+  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
+  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
+  // models' rounds run one after the other, as do those of a block batch_takes refuses.
+  const bool serial = !m->batch || m->need.max_bank > 0 ||
+                      m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+                      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 ||
+                      !batch_takes(plans[0]);
+  // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
+  const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
+                           !paged::has_paged_weights(m);
   auto validate = [&](int i) {
     if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
       return fail("launch_batch: round plans of the sequences' model");
     for (int j = 0; j < i; ++j)
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
-    // Its cold experts' failure, left for its own launch to take and report (one not taken here would be taken by its
-    // submission, after the members before it went out).
-    if (m->offload && m->offload->cold_error_pending(seqs[i]))
-      return fail("launch_batch: a sequence whose cold experts failed");
-    return validate_round(plans[i], seqs[i], gens[i]);
+    if (const int rc = validate_round(plans[i], seqs[i], gens[i])) return rc;
+    const int r_rows = std::max(plans[i]->width + 1, 1);
+    const int64_t r_end = int64_t(seqs[i]->position) + int64_t(seqs[i]->in_flight_rows()) + int64_t(r_rows);
+    if (const int rc = guarded([&] {
+          if (!maps_direct && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+            paged::ensure_active_paged_kv(m, seqs[i], r_end, seqs[i]->st, /*lock_prefill=*/true);
+          }
+          ensure_seq_demand_buffers(seqs[i], r_end, seqs[i]->st);
+          return 0;
+        }))
+      return rc;
+    // Every member's planes backed before the first member's round (or sync) goes out.
+    return maps_direct ? 0 : refuse_unbacked_round(seqs[i], "launch_batch", r_rows);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
-      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 || !batch_takes(plans[0]))
+  if (serial)
     return launch_serial_batch(
-        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
+        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
@@ -2391,6 +2970,18 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   for (int i = 0; i < n; ++i) ord[i] = i;
   std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
 
+  if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+    // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes), as a CUDA failure
+    // does: the C ABI's error, before any member's round goes out.  Each member's own rows, as submit_round passes
+    // alone: run_batch's strata attention reads a member's scratch with its rows only (attn_rows), and the batch's sum
+    // would grow that scratch past the round_rows rows the session's dry size holds.
+    if (const int rc = guarded([&] {
+          for (int i = 0; i < n; ++i)
+            paged::sync_paged_kv_pointers(m, seqs[ord[i]], /*materialize_draft=*/true, plans[ord[i]]->width + 1);
+          return 0;
+        }))
+      return rc;
+  }
   BatchRounds& B = *m->batch;
   bool any_shared = false, any_qsa = false;
   for (int i = 0; i < n; ++i) {
@@ -2398,9 +2989,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   }
   return guarded([&] {
-    // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
-    // hold prefill_mu).
-    auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
+    // Lock order: prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may hold prefill_mu).
     std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
     if (any_shared) prefill_lock.lock();
     if (any_qsa) {
@@ -2431,6 +3020,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
+      s->kept_state = true;  // as submit_round: the round writes rows from its position on
       if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
@@ -2468,11 +3058,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
-    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
+    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
       if (seen >= BatchRounds::kGraphWarmHits) {
+        const auto started = std::chrono::steady_clock::now();
         B.hits.erase(key);
         ++B.captured;
         Captured c;
@@ -2517,6 +3108,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           B.graphs_ok = false;                              // canvas pass: the next capture with it inline
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
+        m->graph_captures.fetch_add(1, std::memory_order_relaxed);
+        m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - started).count()),
+                                     std::memory_order_relaxed);
       }
     }
     if (it != B.graphs.end()) {
@@ -2538,7 +3133,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
       if (s->bus_bill) s->bus_bill->submitted(phase);
-      if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
     }
@@ -2561,9 +3155,6 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     else
       poll_event(s->ev[seq % kRing], 0);
     check_ple_io(s);
-    // The CPU cold-expert path's driver computed this round's cold experts (cold_driver.h): a failure there is this
-    // round's.
-    if (s->m->offload) s->m->offload->take_cold_error(s);
     *out = s->ring_host[seq % kRing];
     if (out->seq_no != seq) return fail("ring entry out of order (" + std::to_string(out->seq_no) + ")");
     s->read_no = seq;
@@ -2580,7 +3171,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
         if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
           float ms = 0;
           CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
-          s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
+          s->m->cpu_workers()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
         }
       }
     }
@@ -2596,6 +3187,15 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     if (kind == 'R') {
       const int start = out->position - out->n_tokens;
       ring_wrote(s, start, start + std::max(rows, FLYX_MAX_ROWS));
+      // The copy's watermark moves on over the round's rows only where it already reached their start (the round's
+      // launch materialized up to it, submit_round): a round after rows nothing materialized (a launch that did not
+      // sync the copy) leaves them below the watermark, for the next sync to materialize, never claimed valid.
+      for (auto& kb : s->kv) {
+        if (kb.paged_draft_id >= 0 && kb.kq != nullptr && kb.paged_draft_valid_pos >= start &&
+            out->position > kb.paged_draft_valid_pos) {
+          kb.paged_draft_valid_pos = out->position;
+        }
+      }
     }
     s->update_write_hi();
     return 0;
@@ -2631,7 +3231,6 @@ int ready(flyx_seq* s) {
     check_ple_io(s);
     if (r == cudaErrorNotReady) return 0;
     CK(r);
-    if (s->m->offload) s->m->offload->take_cold_error(s);
     return 1;
   });
 }
@@ -2665,12 +3264,20 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n) {
 
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
+  // As prefill and launch: a rewind writes the slots' state and reads the paged bindings, so no resource publish
+  // (set_resource_plan, residency_mu exclusive) runs beside it.
+  std::shared_lock residency(s->m->residency_mu);
   return guarded([&] {
     check_idle(s, true);
     s->failed_launch.clear();
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
+      shrink_seq_demand_buffers(s, 0);
+      if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, 0);
+      }
       return int(pos == 0);
     }
     if (pos > s->position) return fail("cannot rewind forward");
@@ -2696,6 +3303,37 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       // passes since have gone round it): outside the rollback window, a checkpoint or a new prefill instead.
       if (pos < s->rewind_floor()) break;
       const int rows = pos - mt.start;
+      // Where each ShortConv window folds, decided before any state moves.  A paged window without device pages under
+      // the published plan (an OWNER's after another session's plan kept its state: Session::prepare rewinds before
+      // the request publishes its own) folds in its committed host copy, the replay rows read back from the device;
+      // the kernel cannot read it there.  Without a whole host copy (or with part of it on the device) no rollback, as
+      // a window a ring no longer holds.  Every other window (device pages, host reads, the sequence's own memory):
+      // the kernel.
+      std::vector<uint8_t> host_fold;
+      bool any_host_fold = false;
+      if (!s->sconv.empty()) {
+        // s->sconv_layers holds decode window pointers; rollback runs between passes, never during a streamed prefill.
+        if (s->m->paged && s->m->paged->executor().in_pass()) {
+          throw std::logic_error("shortconv_fold (rollback): sconv_layers must never be read during a paged prefill pass");
+        }
+        if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+          paged::sync_paged_kv_pointers(s->m, s);
+        }
+        host_fold.assign(s->sconv.size(), 0);
+        for (size_t i = 0; i < s->sconv.size(); ++i) {
+          const ShortConvBuf& sc = s->sconv[i];
+          const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+          if (!sc.paged || !paged::paged_range_unmapped(s->m, reinterpret_cast<const uint8_t*>(sc.win), win_bytes))
+            continue;
+          if (sc.paged_obj_id < 0 || size_t(rows) * size_t(sc.channels) > sc.r_stride ||
+              !paged::paged_window_host_foldable(s->m, sc.paged_obj_id, sc.win, win_bytes)) {
+            reset_state(s, anchor);
+            return 0;
+          }
+          host_fold[i] = 1;
+          any_host_fold = true;
+        }
+      }
       for (auto& g : s->gdn) {
         gdn_recur(g.S, g.s_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P, nullptr,
                   rows, nullptr, false, s->st);
@@ -2703,7 +3341,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
                       rows, nullptr, false, s->st);
       }
       if (!s->sconv.empty()) {
-        if (s->sconv_alike) {
+        if (s->sconv_alike && !any_host_fold) {
           const ShortConvBuf& f = s->sconv[0];
           shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotExplicit + sl,
                          kSlotExplicit + to, kSlotExplicit + rsl, f.channels, f.conv, s->P, rows, nullptr, false,
@@ -2711,19 +3349,44 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
         } else {
           for (size_t i = 0; i < s->sconv.size(); ++i) {
             const ShortConvBuf& sc = s->sconv[i];
-            shortconv_fold(s->sconv_layers + i, 1, sc.w_stride, sc.r_stride, kSlotExplicit + sl, kSlotExplicit + to,
-                           kSlotExplicit + rsl, sc.channels, sc.conv, s->P, rows, nullptr, false, s->st);
+            if (host_fold[i]) {
+              // The same rows the kernel copies, after this stream's writes of the round's replay rows.
+              paged::paged_fold_host_window(s->m, sc.paged_obj_id, sc.w_stride, sl, to, sc.channels, sc.conv, rows,
+                                            sc.replay + size_t(rsl) * sc.r_stride, s->st);
+            } else {
+              shortconv_fold(s->sconv_layers + i, 1, sc.w_stride, sc.r_stride, kSlotExplicit + sl, kSlotExplicit + to,
+                             kSlotExplicit + rsl, sc.channels, sc.conv, s->P, rows, nullptr, false, s->st);
+            }
           }
         }
+        // The host copies final before rewind returns: a pass's pull, a publish's replay (bind_paged_kv) or a
+        // checkpoint reads them on streams of their own.
+        if (any_host_fold) sync_stream(s);
       }
       s->meta[sl].rows = rows;  // tokens past pos are discarded; later rewinds must not replay stale rows
       for (int k = 1; k <= back; ++k) s->meta[flyx_round_slot(r + k)].valid = false;
       s->rope_delta = mt.rope_delta;
       s->prev_pos3d_at = -1;
       if (pos < s->head_pos) s->head_pos = -1;
+      const int prev_pos = s->position;
       s->qsa_resync(s->position, pos, pos);
       set_params(s, pos, anchor, r + 1);
       s->reload_page_ring(pos);
+      int64_t keep_hi = pos;
+      for (const auto& ck : s->ckp) {
+        if (ck.valid && ck.pos > keep_hi) keep_hi = ck.pos;
+      }
+      const bool shrink_demand = would_shrink_seq_demand_buffers(s, keep_hi);
+      const bool shrink_paged = (prev_pos - keep_hi >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+                                !s->m->paged->executor().in_pass();
+      if (shrink_demand || shrink_paged) {
+        sync_stream(s);
+        if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
+        if (shrink_paged) {
+          std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+          paged::trim_paged_kv_tail(s->m, s, keep_hi);
+        }
+      }
       CK(cudaGetLastError());
       return 1;
     }
@@ -2737,6 +3400,9 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
 int checkpoint(flyx_seq* s, int32_t c) {
   if (!s) return no_sequence("checkpoint");
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
+  // As rewind: copy_checkpoint_state reads the paged bindings, so no resource publish (set_resource_plan,
+  // residency_mu exclusive) runs beside it.
+  std::shared_lock residency(s->m->residency_mu);
   return guarded([&] {
     check_idle(s);
     ensure_checkpoint_slot(s, c);
@@ -2760,6 +3426,8 @@ int checkpoint(flyx_seq* s, int32_t c) {
       }
     }
     copy_checkpoint_state(s, c, sl, pos, true, snap);
+    sync_stream(s);  // the checkpoint's copies are done before its bytes are the caller's (as snapshot_save's), so
+                     // a publish after this lock goes cannot unmap under a copy still reading the bindings
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
     s->ckp[c].has_head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];
@@ -2788,6 +3456,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return -1;
   // The checkpoint keeps no drafter window of its own: what the ring held of it, a later position overwrote.
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind
   return guarded([&] {
     check_idle(s, true);
     s->failed_launch.clear();
@@ -2796,6 +3465,12 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
       return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
+    s->kept_state = true;  // the checkpoint's state goes onto the slots before set_params settles the position
+    const int prev_pos = s->position;
+    ensure_seq_demand_buffers(s, s->ckp[c].pos, s->st);
+    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, s->ckp[c].pos, s->st, /*lock_prefill=*/true);
+    }
     // Flush any uncommitted round rows to host memory and drop stale cached groups before restoring the
     // checkpoint's exact-window ring slots.
     s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
@@ -2816,6 +3491,21 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
       s->ple_failed.store(false, std::memory_order_release);
       s->unread_dropped = false;
     }
+    int64_t keep_hi = s->position;
+    for (const auto& ck : s->ckp) {
+      if (ck.valid && ck.pos > keep_hi) keep_hi = ck.pos;
+    }
+    const bool shrink_demand = would_shrink_seq_demand_buffers(s, keep_hi);
+    const bool shrink_paged = (prev_pos - keep_hi >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+                              !s->m->paged->executor().in_pass();
+    if (shrink_demand || shrink_paged) {
+      sync_stream(s);
+      if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
+      if (shrink_paged) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, keep_hi);
+      }
+    }
     return s->position;
   });
 }
@@ -2834,6 +3524,16 @@ using flyx::backends::kSnapshotMagic;
 using flyx::backends::kSnapshotVersion;
 using flyx::backends::pieces_hold;
 using flyx::backends::SnapshotHeader;
+
+// Whether a snapshot carries the layer's strata copy: a copy the session holds with its cache (allocated with it), never
+// a paged kv_draft (paged_draft_id >= 0).  A paged copy is bound (kq) only while the live plan keeps its object resident
+// or host-read, and holds only what sync_paged_kv_pointers materialized from the exact K/V up to paged_draft_valid_pos:
+// saving it would make a snapshot's size, layout hash and bytes depend on which plan is live and on the session's
+// history, not on its state.  Its codes are a function of the exact K/V (write_strata_codes, bit-identical eager and
+// lazy), so a snapshot holds the exact K/V alone and a load leaves the copy to be materialized again from its start.
+bool saved_copy(const KvBuf& b) {
+  return b.kq != nullptr && b.paged_draft_id < 0 && !b.rebuild_private_draft;
+}
 
 // The layout of a snapshot at `pos`: the caches' shapes and formats, and the rows exact attention computed
 // (snapshot_exact_rows): a checkpoint taken under one switch loads only where another switch computed the same rows.
@@ -2857,7 +3557,11 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
       mix(uint64_t(store));
       mix(uint64_t(store ? b.qsa.exact_window : 0));
     }
-    if (b.kq) {  // the strata copy, saved with the cache: its format too
+    if (s->kv_method == FLYX_KV_STRATA && (b.paged_draft_id >= 0 || b.rebuild_private_draft)) {
+      mix(0x53545232ull);  // derived 2-bit codes, identical for the slot owner and private sessions
+      mix(uint64_t(m->opt.kernels.strata_grid));
+    }
+    if (saved_copy(b)) {  // the strata copy, saved with the cache: its format too
       mix(uint64_t(b.bits));
       mix(uint64_t(strata_words(k.hd, b.bits)));
       mix(uint64_t(b.grid));
@@ -2915,7 +3619,7 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
     } else {
       n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
     }
-    if (b.kq) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
+    if (saved_copy(b)) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
       n += 2 * uint64_t(strata_span(pos) - begin / 16 * 16) * k.nkv * strata_words(k.hd, b.bits) * sizeof(uint32_t);
       n += 2 * uint64_t(pos - begin) * k.nkv * sizeof(__half2);
     }
@@ -2927,17 +3631,71 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   return n;
 }
 
+// A range of a paged K/V plane or ShortConv window a snapshot copies, named by its object and its offset there (the
+// binding's own layout: the K or V data plane, its FP8 scale plane at paged_*_scale_off, a ring's slots, a window's round
+// slot), never by looking its address up.
+struct PagedSpan {
+  int tid = -1;
+  size_t offset = 0;
+  size_t bytes = 0;
+};
+
+// What a snapshot's dry walk (snapshot_parts with a probe) finds before any byte moves.
+struct SnapshotProbe {
+  std::string unmapped;          // the first range of a paged object addressed directly without device pages behind it
+  std::vector<PagedSpan> paged;  // the routed ranges, in walk order: their homes (save) or targets (load) checked next
+  std::vector<PagedSpan> windows;  // the routed ShortConv round slots a load writes (their windows: paged_fill_host_window)
+};
+
+// The K/V cache's planes are its visit's ObjectTable objects bound as the sequence's own layout, at the object's live
+// base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object (paged::paged_move), so a plane without
+// device pages is read from, or restored into, the host copy the passes pull.  Not routed (copied through their pointers
+// as before, refused when unmapped): host_read planes, sparse staging (pageable), hosted QSA, split FP8 scales, a cache
+// whose pointers are not the objects' bases.
+bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
+  if (!s->m->paged || b.paged_k_id < 0 || b.paged_v_id < 0 || b.pageable || b.qsa_host() || b.paged_kv_host_read ||
+      b.ks_host || b.vk || k.layers != 1)
+    return false;
+  const paged::ObjectTable& objs = s->m->paged->objects();
+  uint8_t* kb = objs.current_device_base_ptr(b.paged_k_id);
+  uint8_t* vb = objs.current_device_base_ptr(b.paged_v_id);
+  if (static_cast<uint8_t*>(b.k) != kb || static_cast<uint8_t*>(b.v) != vb) return false;
+  if (!k.fp8) return true;
+  return b.paged_k_scale_off > 0 && b.paged_v_scale_off > 0 &&
+         reinterpret_cast<uint8_t*>(b.ks) == kb + b.paged_k_scale_off &&
+         reinterpret_cast<uint8_t*>(b.vs) == vb + b.paged_v_scale_off;
+}
+
+bool sconv_routed(const flyx_seq* s, const ShortConvBuf& sc) {
+  return s->m->paged && sc.paged && sc.paged_obj_id >= 0 &&
+         reinterpret_cast<uint8_t*>(sc.win) == s->m->paged->objects().current_device_base_ptr(sc.paged_obj_id);
+}
+
 // Every part of a snapshot of the state at `pos`, between the host pieces and the device in the layout above.
 // Saving reads checkpoint c's recurrent part; loading writes the current round slot's, as restore() does.
-void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save) {
-  auto copy = [&](void* dev, size_t bytes) {
+// probe (non-null): copies nothing, touches neither the host pieces nor the stream nor any object; names the first device
+// range the copies would address directly in a paged object without device pages behind it (a copy through unmapped VA
+// would fault the context), and lists the routed ranges, whose homes or targets the caller checks before any byte moves.
+void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save,
+                    SnapshotProbe* probe = nullptr) {
+  auto copy = [&](void* dev, size_t bytes, PagedSpan span = {}) {
+    if (bytes == 0) return;
+    span.bytes = bytes;
+    if (probe) {
+      if (span.tid >= 0) probe->paged.push_back(span);
+      else if (probe->unmapped.empty() && paged::paged_range_unmapped(s->m, static_cast<const uint8_t*>(dev), bytes))
+        probe->unmapped = std::to_string(bytes) + " B at " + std::to_string(reinterpret_cast<uintptr_t>(dev));
+      return;
+    }
     host.take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+      if (span.tid >= 0) return paged::paged_move(s->m, span.tid, span.offset + o, h, len, save, s->st);
       uint8_t* d = static_cast<uint8_t*>(dev) + o;
       // cudaMemcpyDefault: the checkpoints' recurrent part is in host memory, the K/V on the device
       CK(cudaMemcpyAsync(save ? static_cast<void*>(h) : static_cast<void*>(d), save ? static_cast<const void*>(d) : h,
                          len, cudaMemcpyDefault, s->st));
     });
   };
+  const bool unmapped = probe != nullptr;  // the walk's host-memory parts below copy nothing in a probe
   for (const IndexBuf& ib : s->index_bufs) {
     const int g_begin = begin / ib.group, g_end = pos / ib.group;
     const int tail = pos % ib.group;
@@ -2960,7 +3718,9 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
     const int slots = b.ring ? b.ring : s->cap;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16), width = size_t(k.nkv) * k.hd;
+    const bool routed = kv_routed(s, b, k);
     auto copy_page = [&](void* ptr, size_t bytes) {
+      if (unmapped) return;  // pageable host pages
       if (save && !host_synced) {
         sync_stream(s);  // ensure prior stream writes (flush_page_prefill) completed before CPU reads pageable RAM
         host_synced = true;
@@ -3009,17 +3769,12 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
               copy(b.ckp_vs[c], size_t(win_n) * sc_bytes);
             }
           } else {
-            const int ring_base = qc.sink + qc.slots * qc.group;
+            // The window's cells: the device ring past the slots (b.ref()'s cells, as the checkpoint's own move walks
+            // them), one plane's whole window at a time, run by run.
             auto load_ring = [&](void* dev_ptr, size_t unit) {
-              int done = 0;
-              while (done < win_n) {
-                const int p = win_lo + done;
-                const int off = (p - qc.sink) % qc.tail;
-                const int chunk = std::min(win_n - done, qc.tail - off);
-                const int slot = ring_base + off;
-                copy(static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
-                done += chunk;
-              }
+              paged::for_each_cell_run(b.ref(), win_lo, end, [&](int, int cell, int n) {
+                copy(static_cast<uint8_t*>(dev_ptr) + size_t(cell) * unit, size_t(n) * unit);
+              });
             };
             load_ring(b.k, row_bytes);
             load_ring(b.v, row_bytes);
@@ -3077,6 +3832,17 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         }
         const size_t offset = (size_t(l) * b.layer_stride + size_t(first) * width) * elem;
         const size_t bytes = size_t(end - first) * width * elem;
+        if (routed) {  // the planes' data from offset 0, its scales from paged_*_scale_off (kv_plane_fit.h)
+          copy(static_cast<uint8_t*>(b.k) + offset, bytes, {b.paged_k_id, offset});
+          copy(static_cast<uint8_t*>(b.v) + offset, bytes, {b.paged_v_id, offset});
+          if (k.fp8) {
+            const size_t sc_off = (size_t(l) * slots + first) * k.nkv * sizeof(float);
+            const size_t sc_bytes = size_t(end - first) * k.nkv * sizeof(float);
+            copy(reinterpret_cast<uint8_t*>(b.ks) + sc_off, sc_bytes, {b.paged_k_id, b.paged_k_scale_off + sc_off});
+            copy(reinterpret_cast<uint8_t*>(b.vs) + sc_off, sc_bytes, {b.paged_v_id, b.paged_v_scale_off + sc_off});
+          }
+          continue;
+        }
         copy(static_cast<uint8_t*>(b.k) + offset, bytes);
         copy(static_cast<uint8_t*>(b.v) + offset, bytes);
         if (k.fp8 && b.ks_host) {  // the device part's scales, then the others' from host memory
@@ -3094,14 +3860,16 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         }
       }
     }
-    if (b.kq) {  // one layer's (strata attention): its codes 16 positions at a time, its scales
+    if (saved_copy(b)) {  // one layer's (strata attention): its codes 16 positions at a time, its scales
       // A partially filled tile in the parent is overwritten with the completed tile from the child.
       const int tile_begin = begin / 16 * 16;
       const size_t offset = size_t(tile_begin) * k.nkv * b.words;
       const int file_words = strata_words(k.hd, b.bits);
       const size_t codes = size_t(strata_span(pos) - tile_begin) * k.nkv * file_words * sizeof(uint32_t);
       const size_t scales = size_t(pos - begin) * k.nkv * sizeof(__half2);
-      if (b.words != file_words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
+      if (unmapped && b.words != file_words) {
+        // the hosted copy's codes are host memory, read by the CPU: nothing to probe
+      } else if (b.words != file_words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
         if (!host_synced) {
           sync_stream(s);  // finish any queued copy_home / stream writes before CPU accesses b.kq / b.vq
           host_synced = true;
@@ -3125,37 +3893,63 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     copy(save ? g.ckp_S[c] : g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     copy(save ? g.ckp_win[c] : g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
-  for (ShortConvBuf& sc : s->sconv)
-    copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  for (ShortConvBuf& sc : s->sconv) {
+    const size_t bytes = sc.w_stride * sizeof(float);
+    if (!save && sconv_routed(s, sc)) {  // the current round slot of the window's object
+      copy(sc.win + sl * sc.w_stride, bytes, {sc.paged_obj_id, size_t(sl) * bytes});
+      if (probe) probe->windows.push_back({sc.paged_obj_id, size_t(sl) * bytes, bytes});
+      continue;
+    }
+    copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, bytes);
+  }
   const size_t w = size_t(s->m->states.ring_width) * sizeof(float);
   if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
-  else if (w && save)  // no row before position 0
+  else if (w && save && !unmapped)  // no row before position 0
     host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
   if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
     copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
+}
+
+// snapshot_bytes with residency_mu shared already held: snapshot_save takes that one lock for its size call and
+// its copy, never a recursive second lock on the same shared_mutex.
+int snapshot_bytes_locked(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
+  if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return fail("no checkpoint in that slot");
+  if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
+  // A ring is saved as its slots are now: the checkpoint's window must still be there.
+  if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes): the C ABI's error.
+    if (const int rc = guarded([&] { return paged::sync_paged_kv_pointers(s->m, s), 0; })) return rc;
+  }
+  const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
+  *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
+  return 0;
 }
 
 }  // namespace
 
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (!s) return no_sequence("snapshot_bytes");
-  if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return fail("no checkpoint in that slot");
-  if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
-  // A ring is saved as its slots are now: the checkpoint's window must still be there.
-  if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
-  const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
-  *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
-  return 0;
+  std::shared_lock residency(s->m->residency_mu);  // as rewind: sync_paged_kv_pointers reads the paged bindings
+  return snapshot_bytes_locked(s, c, begin, out);
 }
 
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
+  if (!s) return no_sequence("snapshot_bytes");
+  // One shared lock for the size call (the unlocked inner, snapshot_bytes_locked) and the copy below:
+  // sync_paged_kv_pointers, materialize_strata and snapshot_parts read the bindings, and the guarded body ends
+  // in sync_stream, so nothing this call queued still reads them once the lock goes.
+  std::shared_lock residency(s->m->residency_mu);
   uint64_t need = 0;
-  if (snapshot_bytes(s, c, begin, &need) != 0) return -1;
+  if (const int rc = snapshot_bytes_locked(s, c, begin, &need)) return rc;
   const int pos = s->ckp[c].pos;
   if (bytes < need || !pieces_hold(dst, need))
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
+    // A paged kv_draft is not saved (saved_copy): nothing to materialize for the snapshot, whichever plan is live.
+    if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass())
+      paged::sync_paged_kv_pointers(s->m, s);
     const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
     const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s, pos), pos, begin, need,
                            s->ckp[c].rope_delta, flags};
@@ -3163,6 +3957,20 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     host.put(&h, sizeof h);
     s->copy_home(false);  // the copy saved from its host home
     s->qsa_settle(s->position);  // QSA layers' K/V saved from host memory
+    // Before any byte moves: the pointers the copies read directly, none in a paged object without device pages (a copy
+    // through unmapped VA would fault the context); and every routed plane range read from where it lives now, its device
+    // pages or the host copy the passes committed (an OWNER session before its own plan is published, a plan keeping
+    // the planes off the device), never a range with neither.
+    SnapshotProbe probe;
+    snapshot_parts(s, c, begin, pos, flags, host, true, &probe);
+    if (!probe.unmapped.empty())
+      return sync_stream(s), fail("snapshot_save: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
+                  ") have no device pages under the published plan; save after a plan that maps them is published");
+    for (const PagedSpan& p : probe.paged)
+      if (paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
+        return sync_stream(s), fail("snapshot_save: paged object '" + s->m->paged->objects().get(p.tid).name +
+                                    "' range [" + std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) +
+                                    ") has neither device pages nor a committed host copy; nothing was saved");
     snapshot_parts(s, c, begin, pos, flags, host, true);
     sync_stream(s);
     return pos;
@@ -3171,6 +3979,11 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
 
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (!s) return no_sequence("snapshot_load");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes): the C ABI's error.
+    if (const int rc = guarded([&] { return paged::sync_paged_kv_pointers(s->m, s), 0; })) return rc;
+  }
   SnapshotHeader h{};
   std::string err;
   // The layout depends on the snapshot's position (the rows exact attention computed): its header says which.
@@ -3186,7 +3999,66 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
+    const int prev_pos = s->position;
+    if (h.pos > 0 && s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, h.pos, s->st, /*lock_prefill=*/true);
+    }
+    {
+      // Before any state or byte changes: every range the load writes through a pointer has device pages (a paged
+      // object's range without them, not routed below, refuses the load and leaves the sequence as it was).
+      HostCursor probe_cursor{src, sizeof h};
+      SnapshotProbe probe;
+      snapshot_parts(s, -1, h.begin, h.pos, h.flags, probe_cursor, false, &probe);
+      if (!probe.unmapped.empty())
+        return fail("snapshot_load: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
+                    ") have no device pages under the published plan; load after a plan that maps them is published");
+      // Routed planes (kv_routed, sconv_routed) are written where they live now (paged::paged_load_targets): their device
+      // pages, and the host copy the next pass pulls or a publish replays.  A delta keeps [0, begin): each routed plane
+      // must hold it somewhere, else the load would leave a sequence missing its prefix.
+      if (h.begin > 0) {
+        for (size_t i = 0; i < s->kv.size(); ++i) {
+          const KvBuf& b = s->kv[i];
+          const KvSpec& k = s->m->states.kv[i];
+          if (b.ring || !kv_routed(s, b, k)) continue;
+          const size_t data = size_t(h.begin) * b.row, sc = size_t(h.begin) * size_t(k.nkv) * sizeof(float);
+          const PagedSpan prefix[] = {{b.paged_k_id, 0, data},
+                                      {b.paged_v_id, 0, data},
+                                      {b.paged_k_id, b.paged_k_scale_off, k.fp8 ? sc : 0},
+                                      {b.paged_v_id, b.paged_v_scale_off, k.fp8 ? sc : 0}};
+          for (const PagedSpan& p : prefix)
+            if (p.bytes && paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
+              return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
+                          s->m->paged->objects().get(p.tid).name + "' range [" + std::to_string(p.offset) + ", " +
+                          std::to_string(p.offset + p.bytes) +
+                          "), which has neither device pages nor a committed host copy; load a whole snapshot");
+        }
+      }
+      // The host pages the routed writes need, before any of them: a refusal for want of host memory leaves every byte
+      // and every valid range as it was (backing the table's pools give the object, as a streamed pass's write-back).
+      const paged::ObjectTable* objs = s->m->paged ? &s->m->paged->objects() : nullptr;
+      std::vector<std::pair<int, size_t>> fill;  // windows' objects and bytes
+      try {
+        for (const PagedSpan& p : probe.paged) {
+          const bool mapped = objs->device_range_resident_or_bound(p.tid, p.offset, p.bytes);
+          if (paged::paged_load_targets(mapped, objs->get(p.tid).has_host_copy()).host)
+            paged::paged_ensure_host(s->m, p.tid, p.offset, p.bytes);
+        }
+        for (const PagedSpan& w : probe.windows) {
+          // A window whose round slot is unmapped (as copy_checkpoint_state's restore): the next pass pulls it whole, so
+          // the slots the load does not write become the zero state.
+          if (objs->device_range_resident_or_bound(w.tid, w.offset, w.bytes)) continue;
+          const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * w.bytes;
+          paged::paged_ensure_host(s->m, w.tid, 0, win_bytes);
+          fill.push_back({w.tid, win_bytes});
+        }
+      } catch (const std::exception& e) {
+        return fail(std::string("snapshot_load: no host pages for the paged K/V or ShortConv bytes the load restores "
+                                "without device pages (") + e.what() + "); nothing was loaded");
+      }
+      for (const auto& [tid, win_bytes] : fill) paged::paged_fill_host_window(s->m, tid, 0, win_bytes);
+    }
     s->failed_launch.clear();
+    s->kept_state = true;  // the load writes the slots before set_params settles the position
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot
@@ -3194,6 +4066,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       s->qsa_resync(s->position, h.begin, INT_MAX);
       sync_stream(s);
     }
+    if (h.pos > 0) ensure_seq_demand_buffers(s, h.pos, s->st);
     snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
     s->qsa_resync(h.begin, h.pos, h.begin);
     s->reload_page_ring(h.pos);
@@ -3204,8 +4077,29 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
     s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
     set_params(s, h.pos, anchor, s->round);
+    // A paged copy is never in a snapshot (saved_copy): what it held from the snapshot's start on no longer follows the
+    // K/V just loaded, so the next round materializes it again from there (sync_paged_kv_pointers).
+    for (size_t i = 0; i < s->kv.size(); ++i) {
+      auto& kb = s->kv[i];
+      if (kb.paged_draft_id >= 0) kb.paged_draft_valid_pos = std::min(kb.paged_draft_valid_pos, h.begin);
+      if (kb.rebuild_private_draft && h.begin < h.pos) {
+        // No paged binding will refresh this copy before the next round.
+        const auto& k = s->m->states.kv[i];
+        materialize_strata_from_kv(kb.ref(), k.nkv, k.hd, h.begin, h.pos, s->st);
+      }
+    }
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
+    if (h.begin == 0) {
+      if (would_shrink_seq_demand_buffers(s, h.pos)) {
+        shrink_seq_demand_buffers(s, h.pos);
+      }
+      if ((h.pos == 0 || prev_pos - h.pos >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+          !s->m->paged->executor().in_pass()) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, h.pos);
+      }
+    }
     if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {
       for (auto& ck : s->ckp) ck.valid = false;
     }
@@ -3219,16 +4113,21 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     if (s->ple_failed.load(std::memory_order_acquire)) return 0;
     return s->head_pos > 0 ? s->head_pos : 0;
   }
+  std::shared_lock residency(s->m->residency_mu);
+  if (s->m->residency_failed) return fail("replay_head: unusable weight residency");
+  s->m->residency_barrier.store(nullptr);
   if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
   return guarded([&] {
     check_idle(s);
     if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
     if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
     const HeadBlock* hb = nullptr;
+    int head_block = -1;
     for (size_t i = 0; i < p->nodes.size(); ++i) {
       if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
         if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
           hb = h;
+          head_block = p->nodes[i].block;
           break;
         }
       }

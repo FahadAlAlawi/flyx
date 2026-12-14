@@ -3,6 +3,7 @@
 // gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
 // before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
 // (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).
+#include "flyx/cold_split.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -58,7 +59,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     s_take = take;
   }
   __syncthreads();
-  const int take = s_take;
+  int take = s_take;
   for (int p = t; p < M; p += blockDim.x) {
     int rank = -1;
     if (take && candidate(p)) {
@@ -72,6 +73,16 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   __syncthreads();
   if (t < M && s_rank[t] >= 0) s_job_rows[s_rank[t]] = s_rows[t];
   __syncthreads();
+  if (a.split.gpu_read_ns && take) {
+    const int distinct = __syncthreads_count(t < M && s_first[t] == t);
+    const int cold_pairs = __syncthreads_count(t < M && unsigned(s_slot[t]) < unsigned(a.experts) && a.cpu_ok[s_slot[t]]);
+    if (t == 0)
+      s_take = cold_split::choose(a.split, a.rows, distinct - n, M - cold_pairs, n, cold_pairs, s_job_rows, take);
+    __syncthreads();
+    take = s_take;
+    if (t < M && s_rank[t] >= take) s_rank[t] = -1;
+    __syncthreads();
+  }
   if (t == 0) {
     s_offset[0] = 0;
     for (int j = 0; j < take; ++j) s_offset[j + 1] = s_offset[j] + s_job_rows[j];
@@ -90,28 +101,62 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->job[job].out_rows[s_within[p]] = q;
     if (s_first[p] == p) {
       const int e = s_slot[p];
-      box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
-      box->job[job].scales = uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
-      box->job[job].gain = a.gains ? a.gains[e] : 1.f;
-      if (a.up_dtype) {
-        box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
-        box->job[job].up_scales =
-            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
-        box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
+      if (a.paged_group_hosts && a.paged_group_experts > 0) {
+        const int g = e / a.paged_group_experts;
+        const int in_g = e - g * a.paged_group_experts;
+        const uint8_t* base = a.paged_group_hosts[g];
+        box->job[job].payload = uint64_t(uintptr_t(base + a.paged_gu_data_off + size_t(in_g) * a.expert_payload));
+        box->job[job].scales = uint64_t(uintptr_t(base + a.paged_gu_scales_off + size_t(in_g) * a.expert_scales));
+        box->job[job].gain = a.paged_gu_has_rs ? reinterpret_cast<const float*>(base + a.paged_gu_rs_off)[in_g] : 1.f;
+        if (a.up_dtype) {
+          box->job[job].up_payload =
+              uint64_t(uintptr_t(base + a.paged_up_data_off + size_t(in_g) * a.up_expert_payload));
+          box->job[job].up_scales =
+              uint64_t(uintptr_t(base + a.paged_up_scales_off + size_t(in_g) * a.up_expert_scales));
+          box->job[job].up_gain =
+              a.paged_up_has_rs ? reinterpret_cast<const float*>(base + a.paged_up_rs_off)[in_g] : 1.f;
+        } else {
+          box->job[job].up_payload = 0;
+          box->job[job].up_scales = 0;
+          box->job[job].up_gain = 1.f;
+        }
+        if (a.down_dtype) {
+          box->job[job].down_payload =
+              uint64_t(uintptr_t(base + a.paged_dn_data_off + size_t(in_g) * a.down_expert_payload));
+          box->job[job].down_scales =
+              uint64_t(uintptr_t(base + a.paged_dn_scales_off + size_t(in_g) * a.down_expert_scales));
+          box->job[job].down_gain =
+              a.paged_dn_has_rs ? reinterpret_cast<const float*>(base + a.paged_dn_rs_off)[in_g] : 1.f;
+        } else {
+          box->job[job].down_payload = 0;
+          box->job[job].down_scales = 0;
+          box->job[job].down_gain = 1.f;
+        }
       } else {
-        box->job[job].up_payload = 0;
-        box->job[job].up_scales = 0;
-        box->job[job].up_gain = 1.f;
-      }
-      if (a.down_dtype) {
-        box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
-        box->job[job].down_scales =
-            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
-        box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
-      } else {
-        box->job[job].down_payload = 0;
-        box->job[job].down_scales = 0;
-        box->job[job].down_gain = 1.f;
+        box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
+        box->job[job].scales =
+            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
+        box->job[job].gain = a.gains ? a.gains[e] : 1.f;
+        if (a.up_dtype) {
+          box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
+          box->job[job].up_scales =
+              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
+          box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
+        } else {
+          box->job[job].up_payload = 0;
+          box->job[job].up_scales = 0;
+          box->job[job].up_gain = 1.f;
+        }
+        if (a.down_dtype) {
+          box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
+          box->job[job].down_scales =
+              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
+          box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
+        } else {
+          box->job[job].down_payload = 0;
+          box->job[job].down_scales = 0;
+          box->job[job].down_gain = 1.f;
+        }
       }
       box->job[job].rows = s_rows[p];
     }

@@ -13,9 +13,14 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/expert_destination.h"
 #include "backends/cuda/loader/file_reads.h"
 #include "backends/cuda/loader/layout.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/working_set.h"
+#include <deque>
+#include <set>
 
 namespace flyx::cuda {
 
@@ -40,15 +45,64 @@ struct LoadStaging {
   Slot slots[2];
   bf16* d_quant[2] = {nullptr, nullptr};
   size_t d_quant_bytes = 0;
+  uint8_t* d_qout_data = nullptr;
+  size_t d_qout_data_cap = 0;
+  uint8_t* d_qout_scales = nullptr;
+  size_t d_qout_scales_cap = 0;
+  float* d_qout_rs = nullptr;
+  size_t d_qout_rs_cap = 0;
+  float* gains_buf = nullptr;
+  size_t gains_cap = 0;
+  size_t gains_off = 0;
   cudaStream_t st = nullptr;
   int next = 0;
   LoadStaging();
   ~LoadStaging();
   void ensure_quant_staging(size_t min_bytes);
+  void ensure_quant_host_out(size_t data_bytes, size_t scales_bytes, size_t rs_elems);
+  const float* stage_gains(const float* src, size_t count);
 };
 
 // Target quantization applied on the fly during WeightLoader::lin_stack_quant for drafter linears.
 enum class DraftQuant { kNone, kNvfp4, kQ8 };
+
+struct DraftQuants {
+  DraftQuant mtp = DraftQuant::kNone;
+  DraftQuant dflash = DraftQuant::kNone;
+  DraftQuant dspark = DraftQuant::kNone;
+  DraftQuant dspine = DraftQuant::kNone;
+  DraftQuant eagle4 = DraftQuant::kNone;
+};
+
+// The state indices of the description -> this backend's tables.
+struct StateMap {
+  std::vector<int> kv, gdn, sconv, index;  // per description state: index in StateTable::kv / ::gdn / ::sconv, else -1
+  std::vector<bool> ring, canvas;
+};
+
+// Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
+// disk into their final ObjectTable slabs (then freed immediately).
+struct SkeletonData {
+  std::vector<flyx_weight> weights;
+  std::deque<std::pair<flyx_tensor_view, std::string>> views;
+  std::vector<flyx_block> blocks;
+  std::vector<flyx_state> states;
+  flyx_model_desc desc{};
+  std::vector<char> is_draft;
+  std::vector<char> is_mtp;
+  std::vector<WeightLayer> weight_layers;
+  std::vector<std::vector<int>> phys_wls;
+  int embed_wl = -1;
+  int head_wl = -1;
+  DraftQuants dq{};
+  DraftQuant hc_dq = DraftQuant::kNone;
+  StateMap sm;
+  std::unordered_map<int, std::shared_ptr<const PagedExpertLayer>> expert_layers;
+  std::unordered_map<int, std::vector<double>> expert_priors;
+  std::unordered_map<int, std::pair<int, int>> expert_weight_keys;
+  std::vector<char> block_is_paged;
+  std::shared_ptr<void> adapter_carve;
+};
 
 inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, bool packed_blocks) {
   const auto& x = *a.t;
@@ -104,10 +158,17 @@ class WeightLoader {
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
   // weights read since the last trim_read leave the working set, and finish waits for every trim.
   void finish();
-  void finish_stream_block();
+  void select_resident_cache(bool resident);
+  void finish_stream_block(bool private_vectors = false);
+  // Clears per-object dedup maps between distinct paged objects while keeping staging buffers, workers and reads alive.
+  void clear_dense_cache();
+  // Copy small host data to `dst` honoring m_->slab_sink (no-op in measure_only, memcpy on host slab, cudaMemcpy H2D).
+  void copy_to_dst(void* dst, const void* src, size_t bytes);
+  // Queue a contiguous tensor's file reads ahead for LoadReads (no-op when reads_ is inactive or tensor is not backed).
+  void tensor_ahead(int w, bool to_host);
   // The file pages of the weights asked for (t) since the last call leave this process's working set
   // (MappedPageTrimmer: on a thread of its own, while the load reads on).  bind calls it once a block is bound, when
-  // the copies have read them: a weight two blocks share is uploaded once (mats_, packs_, lins_, experts_), and one
+  // the copies have read them: a weight two blocks share is uploaded once, and one
   // asked for again is noted again.
   void trim_read();
   // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
@@ -158,9 +219,19 @@ class WeightLoader {
   // them elsewhere.
   ExpertMat expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
                        bool pinned_archive = true, size_t layer_max_stride = 0, bool first_scales = false);
+  // The same packed experts (NVFP4 or GGML blocks, every expert of the layer, one weight or a stack as expert_mat's)
+  // laid straight into the paged expert_group objects `dest` names (expert_group_destination: paged_group_offsets'
+  // planes, each group's experts at its plane + (e - first) x stride, logical order), without a whole-layer plane:
+  // expert_mat's packing and file reads (queue them ahead with expert_ahead(ws, E, false)), the per-expert scales at
+  // rs_off.  Refuses bf16 rows, E8M0 planes, a load order other than the identity, a destination that does not take
+  // the packed layout (check_expert_destination) and weights expert_mat uploaded already; keeps nothing (a later
+  // expert_mat of ws reads the file again).  Host groups are written when it returns, device groups' copies done.
+  void expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales = false,
+                   bool sync_device = true);
+  // Synchronize all asynchronous device copies queued on the loader's staging stream.
+  void sync_staging();
   // A 3D weight's per-expert scales: [E], 1 where it has none.
   std::vector<float> expert_scales(int w) const;
-  void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
   // Queues the core's reads of the file ranges expert_mat(ws, hot, mapped, ...) copies (where the core reads the file:
   // FileReads), so that the disk reads them while the load works on the blocks before.
   void expert_ahead(int w, int hot, bool mapped) { expert_ahead(std::vector<int>{w}, hot, mapped); }
@@ -221,6 +292,19 @@ class WeightLoader {
     std::pair<size_t, size_t> part_run(size_t p, size_t r0, size_t r1) const;
   };
   ExpertCopy expert_copy(const std::vector<int>& ws, int hot, bool mapped) const;
+  // A stack's parts checked against its first (one dtype, expert count, width and scale): each one's rows an expert
+  // and its view.
+  void expert_parts(const std::vector<int>& ws, bool first_scales, std::vector<size_t>& part_rows,
+                    std::vector<const flyx_tensor_view*>& part_views);
+  // Where a staging slot's packed rows r0 .. r0 + nr - 1 go: payloads, scales (null where none) and E8M0 exponents
+  // (null where none) in the slot, copied by the sink before the slot is reused (ordered on `st`, or done on return).
+  using ExpertChunkSink = std::function<void(size_t r0, size_t nr, const uint8_t* payload, const uint8_t* scales,
+                                             const uint8_t* e8, cudaStream_t st)>;
+  // copy's NVFP4 or GGML-block rows packed a slot at a time from the core's reads (or the mapping), each slot to sink:
+  // expert_mat's and expert_into's one packing.
+  void pack_expert_chunks(const std::vector<int>& ws, const ExpertCopy& copy, const ExpertLayout& layout,
+                          const std::vector<size_t>& part_rows,
+                          const std::vector<const flyx_tensor_view*>& part_views, const ExpertChunkSink& sink);
   // reads_.ahead of each chunk (a stack's: of each part's run of it), where c.reads()
   void queue_expert_reads(const ExpertCopy& c);
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
@@ -233,11 +317,15 @@ class WeightLoader {
   mutable std::vector<int> read_;            // t(w) since trim_read, each once
   mutable std::vector<bool> noted_;          // in read_
   MappedPageTrimmer trimmer_;                // trim_read's
-  std::unordered_map<int, bf16*> mats_;      // matrices uploaded once (a tied head is the embedding)
-  std::unordered_map<int, BlockMat> packs_;  // block weights packed once
-  std::unordered_map<int, float*> vecs_;     // 1D/small float vectors uploaded once (shared across loop passes)
-  std::unordered_map<int, RoundWeight> round_weights_;  // one decision and upload across all loop passes
-  std::map<std::vector<int>, Lin> lins_;     // stacked/single linears uploaded once (shared across loop passes)
+  struct DenseCache {
+    std::unordered_map<int, bf16*> mats;      // matrices uploaded once (a tied head is the embedding)
+    std::unordered_map<int, BlockMat> packs;  // block weights packed once
+    std::unordered_map<int, float*> vecs;     // 1D/small float vectors uploaded once (shared across loop passes)
+    std::unordered_map<int, RoundWeight> round_weights;
+    std::map<std::vector<int>, Lin> lins;     // linears uploaded once (shared across loop passes)
+  };
+  DenseCache dense_, saved_dense_;
+  bool using_resident_cache_ = false;
   std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
@@ -247,5 +335,23 @@ class WeightLoader {
   FileReads reads_;                          // the core's reads of the file for the copies (flyx_bmodel::file_reads)
   LoadTimes times_{};
 };
+
+// Bind a single block of `d` into `m->blocks[block_index]` (or return it without mutating `m->blocks` when
+// `commit == false`, used by measure_only sizing). Honors `m->slab_sink` for direct-to-VRAM, direct-to-Host, or
+// measure-only carving.
+Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
+                        const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
+                        const std::shared_ptr<const PagedExpertLayer>& deferred,
+                        const EmbedBlock* tied_embed_src, int tied_embed_weight,
+                        const PleBlock* existing_ple);
+
+// Queue ahead all large 2D weight tensors read by block `block_index` (excluding routed MoE experts, which use
+// expert_ahead).
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host);
+
+// Collect every relocatable weight pointer inside `blk` that lies within `[slab_base, slab_base + slab_bytes)`
+// as `{offset_from_base, setter}` fixups for PagedWeightsState.
+void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab_bytes,
+                               std::vector<PagedFixup>* out_fixups);
 
 }  // namespace flyx::cuda

@@ -64,6 +64,40 @@ bool init_checked(Session& s, std::source_location at = std::source_location::cu
   return false;
 }
 
+// Direct ABI launches follow Scheduler's publication protocol. Bind each member under
+// one resource-plan lock, and launch nothing if any member's publication fails.
+bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why = nullptr) {
+  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+  std::string err;
+  if (!publish_session_decode_home(s, &err)) {
+    if (why) *why = err;
+    return false;
+  }
+  if (e->api()->launch(p, s.seq(), g) == 0) return true;
+  if (why) *why = e->api()->last_error();
+  return false;
+}
+
+bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std::vector<Session*>& sessions,
+                     const std::vector<const flyx_gen_params*>& gens, std::string* why = nullptr) {
+  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+  std::string err;
+  if (!publish_batch_decode_home(sessions.data(), sessions.size(), &err)) {
+    if (why) *why = err;
+    return false;
+  }
+  std::vector<flyx_seq*> seqs;
+  for (Session* s : sessions) seqs.push_back(s->seq());
+  if (plans.size() != seqs.size() || gens.size() != seqs.size()) {
+    if (why) *why = "launch_together: a plan and parameters per session";
+    return false;
+  }
+  if (e->api()->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(seqs.size())) == 0)
+    return true;
+  if (why) *why = e->api()->last_error();
+  return false;
+}
+
 std::string str(const std::vector<int32_t>& v, size_t n = 12) {
   std::string s;
   for (size_t i = 0; i < v.size() && i < n; ++i) s += (i ? " " : "") + std::to_string(v[i]);
@@ -295,36 +329,100 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
 // (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
 // entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// The second creation order exercises independent page bindings in a permuted batch.
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
-                  const std::string& what, int expected_drafts = -1) {
+                  const std::string& what, int expected_drafts = -1, bool permuted = false) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   std::string err;
   std::vector<std::unique_ptr<Session>> alone, together;
   std::vector<flyx_plan*> plans;
   std::vector<flyx_seq*> seqs;
-  for (size_t i = 0; i < n; ++i) {
-    alone.push_back(std::make_unique<Session>(e));
-    together.push_back(std::make_unique<Session>(e));
-    if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
-    gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
-    gen(*together.back(), prompts[i], 1);
-    plans.push_back(e->round_plan(plan_of[i]));
-    seqs.push_back(together.back()->seq());
+  std::vector<Session*> members;
+  auto pool_bytes = [&](uint64_t except = 0) {
+    flyx_kv_pool_usage usage{};
+    check(api->kv_pool_usage && api->kv_pool_usage(e->bmodel(), except, 0, &usage) == 0,
+          what + ": session page accounting query");
+    return usage.other_device + usage.other_pinned + usage.other_pageable;
+  };
+  if (permuted) {
+    // Create the second member first. Neither creation nor preparation order selects an owner.
+    if (n < 2 || e->paged_owners() != 0) {
+      check(false, what + ": permuted batch needs two sessions and no previous leases");
+      return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      alone.push_back(std::make_unique<Session>(e));
+      together.push_back(std::make_unique<Session>(e));
+    }
+    if (!init_checked(*together[1])) return;
+    for (size_t i = 0; i < n; ++i)
+      if (i != 1 && !init_checked(*together[i])) return;
+    for (size_t i = 0; i < n; ++i)
+      if (!init_checked(*alone[i])) return;
+    for (size_t i = 0; i < n; ++i) {
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(together[i]->seq());
+      members.push_back(together[i].get());
+    }
+    std::vector<uint64_t> ids;
+    bool scoped = e->paged_owners() == int(2 * n);
+    for (size_t i = 0; i < n; ++i) {
+      for (auto* session : {alone[i].get(), together[i].get()}) {
+        const auto id = session->plan_session_id();
+        scoped = scoped && id && std::find(ids.begin(), ids.end(), id) == ids.end() &&
+                 session->paged_owner() && session->kv_geometry() && !session->kv_geometry()->paged_kv_off();
+        ids.push_back(id);
+      }
+    }
+    check(scoped, what + ": all members and references have distinct paged sessions");
+    if (!scoped) return;
+    check(pool_bytes() == 0, what + ": empty sessions reserve addresses without committing KV pages");
+    Engine::KvForecast next{}, full{};
+    full.demand_device = UINT64_MAX;
+    check(!e->fits_shared_kv(128, nullptr, {full}, &next) && pool_bytes() == 0,
+          what + ": unmapped linear growth of a running peer consumes admission budget");
+    full = {};
+    full.pages.device_bytes = UINT64_MAX;
+    check(!e->fits_shared_kv(128, nullptr, {full}, &next) && e->fits_shared_kv(128, nullptr, {}, &next) &&
+              next.pages.device_bytes + next.pages.ram_bytes > 0 && pool_bytes() == 0,
+          what + ": admission waits on pressure and never maps its forecast");
+    for (size_t i = 0; i < n; ++i) gen(*alone[i], prompts[i], 1);  // at the end of its prompt, its first token next
+    gen(*together[1], prompts[1], 1);
+    for (size_t i = 2; i < n; ++i) gen(*together[i], prompts[i], 1);
+    gen(*together[0], prompts[0], 1);
+    const uint64_t all = pool_bytes();
+    check(e->fits_shared_kv(128, alone.front().get(), {}, &next) && pool_bytes() == all,
+          what + ": forecasting an existing prefix leaves every mapping intact");
+    for (auto id : ids)
+      check(pool_bytes(id) < all, what + ": every active session holds separate physical pages");
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      alone.push_back(std::make_unique<Session>(e));
+      together.push_back(std::make_unique<Session>(e));
+      if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
+      gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
+      gen(*together.back(), prompts[i], 1);
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(together.back()->seq());
+      members.push_back(together.back().get());
+    }
   }
   flyx_gen_params g{};
   g.top_p = 1.f;
   const std::vector<const flyx_gen_params*> gens(n, &g);
   int same = 0, total = 0;
   bool ok = true;
+  std::string why;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
+    // Interleave independent rounds with batches so the most recent publication belongs to a different session.
     for (size_t i = 0; i < n; ++i)
-      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
-    ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0;
+    ok = ok && launch_together(e, plans, members, gens, &why);
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
-      std::printf("  %s: %s\n", what.c_str(), api->last_error());
+      std::printf("  %s: %s\n", what.c_str(), why.empty() ? api->last_error() : why.c_str());
       break;
     }
     for (size_t i = 0; i < n; ++i, ++total) {
@@ -338,6 +436,17 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   }
   check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
                                               " of " + std::to_string(total) + " ring entries)");
+  if (permuted) {
+    const auto remaining = pool_bytes(alone.back()->plan_session_id());
+    alone.pop_back();
+    check(remaining && pool_bytes() == remaining, what + ": retire only the departing member's pages");
+    Session fresh(e);
+    if (init_checked(fresh)) {
+      check(pool_bytes() == remaining, what + ": recycled VA has no old mappings");
+      gen(fresh, prompts.back(), 1);
+      check(pool_bytes() > remaining, what + ": recycled VA maps a new prefix");
+    }
+  }
 }
 
 using TreePlans = std::vector<std::pair<int, flyx_plan*>>;
@@ -629,6 +738,31 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
     std::exit(1);
   }
   check_load_reads(*e, path, backend);
+  return e;
+}
+
+// Exercise streamed prefill with the production loader. Decode returns to the solved layout.
+std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("flyx-streamed-" + std::to_string(os::process_id()) + ".json");
+  json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
+  if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
+                {"default_keep", "resident"}, {"rules", rules}};
+  }
+  opt.resource_plan_file = path.string();
+  auto e = std::make_unique<Engine>();
+  std::string err;
+  const bool ok = e->load(model, opt, &err);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  if (!ok) {
+    std::fprintf(stderr, "streamed prefill load failed: %s\n", err.c_str());
+    std::exit(1);
+  }
+  check(e->unified_loop_available(), "streamed prefill uses unified execution");
   return e;
 }
 
@@ -1138,8 +1272,10 @@ void rewind_prefill_rewind(const std::string& model, const std::string& backend,
   oracle.insert(oracle.end(), truth.begin(), truth.end());
   bool ok = api->prefill(e->prefill_plan(), s.seq(), base.data(), l0, &g) == 0 && api->read(s.seq(), &r) == 0;
   // Force all 4 drafts to match the model's greedy continuation so meta[0] records start=l0, rows=5.
+  // The round under s's own decode home (launch_on): ref, of another K/V geometry where s holds the paged K/V slots,
+  // published the last one.
   ok = ok && api->set_oracle(s.seq(), oracle.data(), int32_t(oracle.size())) == 0 &&
-       api->launch(e->round_plan(plan_idx), s.seq(), &g) == 0 && api->read(s.seq(), &r) == 0 && r.n_tokens == 5;
+       launch_on(e.get(), e->round_plan(plan_idx), s, &g) && api->read(s.seq(), &r) == 0 && r.n_tokens == 5;
   // Rewind to l0 + 1 (clamping meta[0].rows from 5 to 1), then prefill 4 different tokens to l0 + 5.
   std::vector<int32_t> alt(4);
   for (int i = 0; i < 4; ++i) alt[size_t(i)] = truth[size_t(i + 1)] == 1 ? 2 : 1;
@@ -1224,6 +1360,30 @@ void dv_chat_checkpoint(const std::string& model, const std::string& backend, co
             ": plain decoding's tokens, the fresh prefill's first token first");
 }
 
+// Mixed golden suites also exercise targets without a ModelTree. Check the refusal until the
+// target supplies a tree, then run its normal token and draft comparisons automatically.
+bool check_cuda_tree_refusal(const std::string& path, const std::string& backend) {
+  if (backend != "cuda") return false;
+  ModelFile file;
+  std::string err;
+  interfaces::ModelOptions mo;
+  mo.speculative = false;
+  mo.drafter = "none";
+  if (!file.open(path, &err)) return false;
+  auto model = interfaces::open_model(file, mo, &err);
+  if (!model || model->model_tree()) return false;
+  EngineOptions o;
+  o.backend = backend;
+  o.max_ctx = 512;
+  o.speculative = false;
+  o.drafter = "none";
+  auto e = std::make_unique<Engine>();
+  const bool loaded = e->load(path, o, &err);
+  check(!loaded && !e->bmodel() && err.find("requires a ModelTree") != std::string::npos,
+        "CUDA refuses a target without a ModelTree: " + err);
+  return true;
+}
+
 // The tiny Qwen3 (models/llama) with its DSpine drafter from its exact weights, drafting 15 a round: transformers'
 // tokens, and its drafts round for round the reference drafter's from transformers' own hidden states at its taps
 // (golden_qwen3_dspine.json): its taps and context on an architecture the reference has no model of.
@@ -1234,7 +1394,9 @@ void dspine_qwen3_checks(const std::string& dir, const std::string& backend) {
     return;
   }
   const json g = json::parse(f);
-  auto e = make(dir + "/tiny_qwen3_dspine.flyx", backend, true, "dspine", false, "draft_weights=exact", false, 512, 15);
+  const auto path = dir + "/tiny_qwen3_dspine.flyx";
+  if (check_cuda_tree_refusal(path, backend)) return;
+  auto e = make(path, backend, true, "dspine", false, "draft_weights=exact", false, 512, 15);
   bool tokens = true;
   int same = 0, total = 0;
   for (const auto& c : g["cases"]) {
@@ -1368,6 +1530,7 @@ void dspark_checks(const std::string& dir, const std::string& backend) {
 
   // The tiny Qwen3 (models/llama) with a DSpark drafter file beside it: its taps, context and rounds.
   const std::string qwen3 = dir + "/tiny_qwen3.flyx", drafter = dir + "/tiny_dspark_qwen3.flyx";
+  if (check_cuda_tree_refusal(qwen3, backend)) return;
   auto plain = make(qwen3, backend, false);
   EngineOptions o;
   o.backend = backend;
@@ -1840,10 +2003,26 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
       if (t > 0 && size_t(t) <= moves.size()) {
         const plan::SessionPlan& to = moves[size_t(t) - 1];
         Session::Relayout r;
+        const flyx_seq_layout before = s.plan().layout;
         const bool ok = s.relayout(to, p, &r, &err);
-        if (refused) *refused = !ok && !r.moved && s.seq() && r.at == r.from && r.at > 0;
+        // A refused target, not a failed detach or a snapshot the target takes no part of (both leave moved
+        // false, at == from and the old sequence in place): the refusal names the target and says the old
+        // layout was kept, and the kept layout is the one the session left on.
+        const bool refused_target =
+            err.rfind("relayout: ", 0) == 0 && err.find("(kept the old layout)") != std::string::npos &&
+            err.find("snapshot_load") == std::string::npos &&
+            (err.find("no such FLYX_KV_AUTO switch") != std::string::npos ||
+             err.find("a K/V layout this backend does not read") != std::string::npos ||
+             err.find("another K/V method, copy or AUTO switch than the loaded sessions'") != std::string::npos ||
+             err.find("--kv-ram") != std::string::npos);
+        if (refused)
+          *refused = !ok && refused_target && !r.moved && s.seq() && r.at == r.from && r.at > 0 &&
+                     s.plan().layout.device_positions == before.device_positions &&
+                     s.plan().layout.copy_host == before.copy_host &&
+                     s.plan().layout.strata_from == before.strata_from && s.plan().layout.method == before.method;
         if (!ok && !(refused && *refused))
           return *what = "turn " + std::to_string(t) + ": " + err, std::vector<int32_t>{-1};
+        if (!ok) *what = err;  // the tolerated refusal, said in the caller's check
         if (ok && (!r.moved || r.at != r.from || r.at <= 0 || r.bytes == 0 ||
                    s.plan().layout.device_positions != to.layout.device_positions ||
                    s.plan().layout.copy_host != to.layout.copy_host))
@@ -1909,16 +2088,19 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
     there_and_back(plain.get(), "relayout, K/V in host memory");
     auto spec = make(model, backend, true, g_block, false, logits, false, 512, kReferenceWidth, false, 0);
     there_and_back(spec.get(), "relayout, K/V in host memory, " + block_label());
-    // a plan the engine refuses (more host memory than it has): the session goes on where it was
-    plan::SessionPlan greedy = plain->full_session();
-    greedy.size.host = uint64_t(1) << 62;
+    // A plan no backend reads (strata_from below FLYX_STRATA_ADVISE is refused by both backends' seq_size, and a
+    // stale sizing epoch makes the static route reprice it through session_plan instead of trusting the saved
+    // bill): the session goes on where it was.
+    plan::SessionPlan refused_plan = plain->full_session();
+    refused_plan.layout.strata_from = FLYX_STRATA_ADVISE - 1;
+    refused_plan.sizing_epoch += 1;
     std::vector<float> still, kept;
     std::string what;
     bool refused = false;
     const auto want_tokens = run(plain.get(), nullptr, {}, &still, &what);
-    const auto got = run(plain.get(), nullptr, {greedy}, &kept, &what, &refused);
+    const auto got = run(plain.get(), nullptr, {refused_plan}, &kept, &what, &refused);
     const auto [ok, note] = same(got, want_tokens, kept, still, what);
-    check(refused && ok, "relayout refused (more host memory than the engine has): the session stays, the same "
+    check(refused && ok, "relayout refused (a layout no backend reads): the session stays, the same "
                          "tokens and logits" + note);
   }
   if (backend != "cuda") return;
@@ -2917,6 +3099,7 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
     const size_t n = prompts.size();
     std::vector<std::unique_ptr<Session>> alone, together;
     std::vector<flyx_seq*> seqs;
+    std::vector<Session*> members;
     bool made = true;  // six sessions: an engine with room for fewer refuses one
     for (const auto& p : prompts) {
       for (auto* v : {&alone, &together}) {
@@ -2925,6 +3108,7 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
         if (made) gen(*v->back(), p, 1);  // at the end of its prompt, its first token the next input
       }
       seqs.push_back(together.back()->seq());
+      members.push_back(together.back().get());
     }
     if (!made) std::printf("  %swarm-ups in rounds of several sequences: a session: %s\n", at.c_str(), err.c_str());
     flyx_plan* const warm_plan = e->round_plan(warm);
@@ -2942,16 +3126,20 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
     };
     bool ok = made;
     int trees = 0, same = 0, grown = 0;
+    std::string why;
     for (int r = 0; r < 12 && ok; ++r) {
       std::vector<flyx_round_result> a(n), b(n), ta(n), tb(n);
+      // Every round under its session's own decode home, the batch under the Scheduler's (launch_on, launch_together).
       for (size_t i = 0; i < n && ok; ++i)
-        ok = api->launch(warm_plan, alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0 &&
-             api->launch(tree_plan, alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &ta[i]) == 0;
-      ok = ok && api->launch_batch(warms.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+        ok = launch_on(e.get(), warm_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0 &&
+             launch_on(e.get(), tree_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &ta[i]) == 0;
+      ok = ok && launch_together(e.get(), warms, members, gens, &why);
       for (size_t i = 0; i < n && ok; ++i) ok = api->read(seqs[i], &b[i]) == 0;
       for (size_t i = 0; i < n && ok; ++i)
-        ok = api->launch(tree_plan, seqs[i], &g) == 0 && api->read(seqs[i], &tb[i]) == 0;
-      if (!ok) std::printf("  %swarm-ups in rounds of several sequences: %s\n", at.c_str(), api->last_error());
+        ok = launch_on(e.get(), tree_plan, *members[i], &g, &why) && api->read(seqs[i], &tb[i]) == 0;
+      if (!ok)
+        std::printf("  %swarm-ups in rounds of several sequences: %s\n", at.c_str(),
+                    why.empty() ? api->last_error() : why.c_str());
       for (size_t i = 0; ok && i < n; ++i, ++trees) {
         same += same_entry(a[i], b[i]) && same_entry(ta[i], tb[i]);
         grown += !star(ta[i]) && !star(tb[i]);
@@ -3989,8 +4177,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     Session resident(plain.get());
     init_checked(resident);
     const auto expected = gen(resident, prompt, 12).tokens;
-    for (const char* cap : {"gpu_layers=0", "gpu_layers=1"}) {
-      auto streamed = make(model, backend, false, "none", false, cap);
+    for (bool keep_first : {false, true}) {
+      const char* cap = keep_first ? "stream after first layer" : "stream all layers";
+      auto streamed = streamed_prefill(model, plain->options(), keep_first);
       Session session(streamed.get());
       init_checked(session);
       check(gen(session, prompt, 12).tokens == expected, std::string(cap) + " preserves greedy tokens");
@@ -3998,14 +4187,15 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       batch_rounds(streamed.get(), {prompt, other}, {0, 0},
                    std::string(cap) + " interleaves streamed rounds from two sessions");
     }
-    // A streamed layer beside K/V in host memory (none of it on the GPU): a split round's attentions stage that K/V in
-    // their own stream, so its spans capture as graphs (such a session ran every round eagerly before).
-    auto tiered = make(model, backend, false, "none", false, "gpu_layers=1", false, 512, kReferenceWidth, false, 0);
+    EngineOptions tiered_options = plain->options();
+    tiered_options.kv_gpu = 0;
+    tiered_options.kv_ram = 1'000'000'000;
+    auto tiered = streamed_prefill(model, tiered_options, true);
     Session session(tiered.get());
     init_checked(session);
     const bool same = gen(session, prompt, 12).tokens == expected;
     const flyx_graph_stats gs = graph_stats(tiered.get(), session);
-    check(same && gs.from_graph > 0, "gpu_layers=1 beside K/V in host memory: greedy tokens from split round graphs (" +
+    check(same && gs.from_graph > 0, "streamed prefill beside host K/V: greedy tokens from round graphs (" +
                                          std::to_string(gs.from_graph) + " from a graph, " +
                                          std::to_string(gs.without_graph) + " without)");
   }
@@ -4061,9 +4251,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     drafting.push_back(make(model, backend, true, "none", false, "", true, 512, -1));
     // On the GPU, DV's weights once each and as its kernels read them: the canvas's norms float, its adapters, MASK
     // embedding and residual context bf16 as stored, the selector's matrices float32 (alpha a number on the host),
-    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.  The load's
-    // estimate leaves out the copies trim() gives back (memory()'s trimmable: the head's W12 and certified copies,
-    // made after the weights in what room is left), which memory()'s weights hold too.
+    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
     flyx_memory_info with{}, without{};
     const Engine &a = *drafting[0], &b = *drafting[1];
     if (dv_file && a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
@@ -4088,11 +4276,11 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
                              a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
                              b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
       const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      const uint64_t held_with = with.weights - with.trimmable, held_without = without.weights - without.trimmable;
+      const uint64_t held_with = with.weights, held_without = without.weights;
       check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
                 held_without == est_without.weights_bytes && held_with >= held_without,
-            "DV's weights on the device: " + std::to_string(held_with) + " bytes past " +
-                std::to_string(with.trimmable) + " trim() gives back (expected " + std::to_string(expected_with) +
+            "DV's weights on the device: " + std::to_string(held_with) + " bytes (expected " +
+                std::to_string(expected_with) +
                 ", plain " + std::to_string(held_without) + " expected " + std::to_string(est_without.weights_bytes) +
                 ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) +
                 ")");
@@ -4271,14 +4459,13 @@ bool batched(Engine* e, flyx_plan* p, const std::vector<Session*>& sessions, int
   flyx_gen_params g{};
   g.top_p = 1.f;
   std::vector<flyx_plan*> plans(sessions.size(), p);
-  std::vector<flyx_seq*> seqs;
-  for (Session* s : sessions) seqs.push_back(s->seq());
   const std::vector<const flyx_gen_params*> gens(sessions.size(), &g);
   flyx_round_result r{};
   for (int i = 0; i < rounds; ++i) {
-    if (api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) return false;
-    for (flyx_seq* q : seqs)
-      if (api->read(q, &r) != 0) return false;
+    // under the decode home the Scheduler publishes for the batch (launch_together)
+    if (!launch_together(e, plans, sessions, gens)) return false;
+    for (Session* s : sessions)
+      if (api->read(s->seq(), &r) != 0) return false;
   }
   return true;
 }
@@ -4365,7 +4552,11 @@ void graph_memory(const std::string& model, const std::string& backend, const st
   {
     const Case& c = cases[std::clamp(which, 0, 1)];
     struct Taken {
-      int64_t each = 0, device = 0, leased = 0, held = 0, room = 0, from_graph = 0, without_graph = 0;
+      // billed: what the sessions' own bills lease (Engine::reserve_session), the paged K/V slots' owner at the
+      // engine's B1 and every other session at its Bn (exec::CommittedSessionBills, ABI 113): not kSessions times
+      // session_bytes(), which is B1's (the cached full_session_ bill) while seven of the eight build OFF.
+      int64_t each = 0, device = 0, leased = 0, billed = -1, held = 0, room = 0, from_graph = 0, without_graph = 0;
+      int owners = 0;
       uint64_t params = 0, unknown = 0;
       size_t rounds = 0, lookup = 0;
     };
@@ -4414,6 +4605,14 @@ void graph_memory(const std::string& model, const std::string& backend, const st
       t.each = int64_t(e->session_bytes());
       t.device = device_held(e.get()) - held0;
       t.leased = int64_t(e->ledger().used()) - used0;
+      if (const exec::CommittedSessionBills bills = e->committed_session_bills(); bills.known) {
+        t.billed = 0;
+        for (const auto& s : kept) {
+          if (!s->seq()) continue;  // refused: no lease kept (init_checked failed above)
+          t.owners += s->paged_owner() ? 1 : 0;
+          t.billed += int64_t(s->paged_owner() ? bills.first_device : bills.additional_device);
+        }
+      }
       t.rounds = e->widths().size();
       t.lookup = e->lookup_widths().size();
       return t;
@@ -4426,10 +4625,14 @@ void graph_memory(const std::string& model, const std::string& backend, const st
               std::to_string(room >> 10) + " KiB: " + std::to_string(on.rounds) + " rounds, " +
               std::to_string(on.lookup) + " lookup rounds), the backend's own figure; none with graphs off");
     check(on.from_graph > 0 && on.without_graph * kWithoutPart <= on.from_graph + on.without_graph &&
-              on.leased == kSessions * on.each && off.leased == kSessions * off.each,
+              on.billed >= 0 && on.leased == on.billed && off.billed >= 0 && off.leased == off.billed,
           at + std::to_string(kSessions) + " sessions' rounds: " + std::to_string(on.from_graph) + " from a graph, " +
               std::to_string(on.without_graph) + " without (one in " + std::to_string(kWithoutPart) +
-              " at most); their graphs " + std::to_string(on.held >> 10) + " KiB of " + std::to_string(on.room >> 10));
+              " at most); their graphs " + std::to_string(on.held >> 10) + " KiB of " + std::to_string(on.room >> 10) +
+              "; leased " + std::to_string(on.leased >> 10) + " KiB, their bills " + std::to_string(on.billed >> 10) +
+              " KiB (" + std::to_string(on.owners) + " owner of the paged K/V slots; graphs off " +
+              std::to_string(off.leased >> 10) + " and " + std::to_string(off.billed >> 10) + " KiB, " +
+              std::to_string(off.owners) + ")");
     check(graphs <= on.room + kPiece + kOthers && graphs > 0,
           at + "they took " + std::to_string(graphs >> 10) + " KiB of the device's memory past their arenas (" +
               std::to_string(off.device >> 10) + " KiB with graphs off), within the " + std::to_string(on.room >> 10) +
@@ -4462,8 +4665,8 @@ bool alone(Engine* e, flyx_plan* p, Session& s, int rounds) {
   flyx_gen_params g{};
   g.top_p = 1.f;
   flyx_round_result r{};
-  for (int i = 0; i < rounds; ++i)
-    if (e->api()->launch(p, s.seq(), &g) != 0 || e->api()->read(s.seq(), &r) != 0) return false;
+  for (int i = 0; i < rounds; ++i)  // under its own decode home (launch_on), not the last batch's
+    if (!launch_on(e, p, s, &g) || e->api()->read(s.seq(), &r) != 0) return false;
   return true;
 }
 
@@ -4654,26 +4857,50 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
     }
   const auto* api = b->api();
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  flyx_seq* s = nullptr;
-  bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size() &&
-             api->seq_new_in(b->bmodel(), &layout, &s) == 0;
-  flyx_gen_params g{};
-  g.limit = 0;
-  flyx_round_result r{};
-  const int n = std::min<int>(8, int(prompt.size()));
-  ran = ran && api->prefill(b->prefill_plan(), s, prompt.data(), n, &g) == 0 && api->read(s, &r) == 0;
-  for (flyx_plan* p : on_b.plans) ran = ran && api->launch(p, s, &g) == 0 && api->read(s, &r) == 0;
+  // The session that runs them is a Session of b (its admission, its lease, the paged K/V slots' owner count), its
+  // rounds launched under its own decode home (launch_on), as every round past generate() in this file: a bare
+  // sequence of seq_new_in is no session the engine admitted, and its rounds ran under whichever plan was published
+  // last.  Freed before the two seq_size below, as the bare sequence was.
+  std::string why;
   flyx_graph_stats st{};
-  ran = ran && api->graph_stats(s, &st) == 0;
-  if (s) api->seq_free(s);
+  bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size();
+  if (!ran) why = "a plan not lowered";
+  {
+    plan::SessionPlan bill;
+    bill.layout = layout;
+    bill.sizing_epoch = b->full_session().sizing_epoch;
+    if (ran && api->seq_size(b->bmodel(), &layout, &bill.size) != 0) {
+      ran = false;
+      why = std::string("seq_size: ") + api->last_error();
+    }
+    Session s(b.get());
+    if (ran && !s.init(bill, &why)) ran = false;
+    flyx_gen_params g{};
+    g.limit = 0;
+    flyx_round_result r{};
+    const int n = std::min<int>(8, int(prompt.size()));
+    if (ran && (api->prefill(b->prefill_plan(), s.seq(), prompt.data(), n, &g) != 0 || api->read(s.seq(), &r) != 0)) {
+      ran = false;
+      why = std::string("prefill: ") + api->last_error();
+    }
+    for (flyx_plan* p : on_b.plans)
+      if (ran && (!launch_on(b.get(), p, s, &g, &why) || api->read(s.seq(), &r) != 0)) {
+        ran = false;
+        if (why.empty()) why = std::string("read: ") + api->last_error();
+      }
+    if (ran && api->graph_stats(s.seq(), &st) != 0) {
+      ran = false;
+      why = std::string("graph_stats: ") + api->last_error();
+    }
+  }
   flyx_seq_size counted{}, run{};
   const bool sized = a->api()->seq_size(a->bmodel(), &layout, &counted) == 0 &&
                      api->seq_size(b->bmodel(), &layout, &run) == 0;
   check(ran && st.captured == rounds.size() && sized && counted.device == run.device,
         "round graphs counted on the counting sequence as on a session that runs them (" +
             std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(st.captured) +
-            " graphs captured on the session): " + std::to_string(counted.device) + " and " +
-            std::to_string(run.device) + " bytes a session of 64 tokens");
+            " graphs captured on the session" + (ran ? std::string() : ", not run: " + why) + "): " +
+            std::to_string(counted.device) + " and " + std::to_string(run.device) + " bytes a session of 64 tokens");
 }
 
 }  // namespace
@@ -4722,19 +4949,49 @@ int device_memory(const std::string& model, const std::string& backend, const st
     flyx_device_info di{};
     flyx_open_options opts{};
     const auto* api = spec->api();
-    // Preflight counts the drafter's own weights. Release optional copies of the target head from both
-    // models after their last round, so only weights required for drafting remain in the difference.
-    api->trim(spec->bmodel(), UINT64_MAX);
-    api->trim(plain->bmodel(), UINT64_MAX);
+    // Compare live weights directly. Unified loads have no optional head copies to release.
     const bool measured = api->probe(&di) == 0 &&
                           api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
                           api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes &&
-              without.weights == plain_est.weights_bytes && with.weights >= without.weights,
-          "DSpine weights: " + std::to_string(with.weights) + " bytes resident (estimated " +
-              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(without.weights) + ", draft " +
-              std::to_string(estimate.draft_weights_bytes) + ")");
+    check(measured && !with.speed && !without.speed && !with.trimmable && !without.trimmable,
+          "DSpine and plain decoding report no optional head copies");
+    // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), both the target weights and
+    // DSpine's drafter weights are objectified into the paged pool (memory().weights == 0 for both, spec_pool_draft > 0
+    // for DSpine's drafter_weights objects).  In the legacy non-paged arena, memory().weights equals estimate.weights_bytes.
+    const auto pool_weights = [](Engine& e, bool spec) {
+      interfaces::ManifestRequest r;
+      r.phase = interfaces::ManifestPhase::decode;
+      r.round_rows = 1;
+      r.context = 64;
+      r.speculation = spec;
+      uint64_t target = 0, drafter = 0;
+      for (const auto& o : e.build_adjusted_manifest(r).objects)
+        if (o.kind == interfaces::ObjectKind::dense_weights || o.kind == interfaces::ObjectKind::expert_group ||
+            o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights)
+          target += o.bytes;
+        else if (o.kind == interfaces::ObjectKind::drafter_weights)
+          drafter += o.bytes;
+      return std::pair<uint64_t, uint64_t>{target, drafter};
+    };
+    const bool paged = with.paged_device > 0 || without.paged_device > 0;
+    const auto [spec_pool, spec_pool_draft] = paged ? pool_weights(*spec, true) : std::pair<uint64_t, uint64_t>{};
+    const auto [plain_pool, plain_pool_draft] = paged ? pool_weights(*plain, false) : std::pair<uint64_t, uint64_t>{};
+    const uint64_t with_held = with.weights + spec_pool + spec_pool_draft;
+    const uint64_t plain_held = without.weights + plain_pool + plain_pool_draft;
+    const bool weights_ok =
+        paged ? (with.paged_device > 0 && without.paged_device > 0 && with.weights == 0 && without.weights == 0 &&
+                 plain_pool > 0 && plain_pool_draft == 0 && spec_pool_draft >= estimate.draft_weights_bytes &&
+                 spec_pool == plain_pool && plain_pool <= without.paged_device &&
+                 spec_pool + spec_pool_draft <= with.paged_device && plain_held <= plain_est.weights_bytes)
+              : (with.weights == estimate.weights_bytes && without.weights == plain_est.weights_bytes);
+    check(measured && estimate.draft_weights_bytes > 0 && weights_ok && with_held >= plain_held,
+          "DSpine weights: " + std::to_string(with_held) + " bytes held (estimated " +
+              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_held) + " estimated " +
+              std::to_string(plain_est.weights_bytes) + "; legacy " + std::to_string(with.weights) + " and " +
+              std::to_string(without.weights) + ", paged weights " + std::to_string(spec_pool) + " and " +
+              std::to_string(plain_pool) + " of pools " + std::to_string(with.paged_device) + " and " +
+              std::to_string(without.paged_device) + "), draft " + std::to_string(estimate.draft_weights_bytes));
   }
   return flyx::test::finish("golden_test");
 }
@@ -4831,9 +5088,8 @@ int main(int argc, char** argv) {
   auto plain8 = make(model, backend, false, g_block, true);
   auto spec8 = make(model, backend, true, g_block, true);
   auto mtp8 = make(model, backend, true, "mtp", true);
-  // Target layers past the first streamed through VRAM (gpu_layers=1) beside this drafter: no reference rounds, but
-  // its drafting must still give plain decoding's tokens, its oracle runs too (the drafter's own weights stay put).
-  auto streamed = backend == "cuda" ? make(model, backend, true, g_block, false, "gpu_layers=1") : nullptr;
+  // Stream target layers past the first beside this drafter, including its oracle runs.
+  auto streamed = backend == "cuda" ? streamed_prefill(model, spec->options(), true) : nullptr;
   std::printf("backend %s, drafts per round %d\n", spec->backend_name().c_str(), spec->width());
   // Without a drafter whose state follows its own rounds only, the rounds are timed once at load at the prompt's
   // context, a round costing the same at any context: no second timing however long the context
@@ -4885,7 +5141,7 @@ int main(int argc, char** argv) {
       const auto oracle = c["oracle"].get<std::vector<int32_t>>();
       streamed->api()->set_oracle(sto.seq(), oracle.data(), static_cast<int32_t>(oracle.size()));
       check(gen(st, prompt, N).tokens == want && gen(sto, prompt, N).tokens == want,
-            g_block + " beside streamed layers (gpu_layers=1), oracle drafts too: the reference's tokens");
+            g_block + " beside streamed prefill layers, oracle drafts too: the reference's tokens");
     }
 
     Session ss(spec.get());
@@ -4984,6 +5240,11 @@ int main(int argc, char** argv) {
                    pick, "rounds of several sequences, plain and each drafter");
       batch_rounds(E, {prompt, other, twice}, {pick.back(), pick.back(), pick.back()},
                    "rounds of three sequences, one plan");
+      // Repeat after permuting the creation and submission order of the paged sessions.
+      if (backend == "cuda" && E->unified_manifest_load() && E->unified_loop_available() &&
+          seq_kv_geometry_available(E->api()) && E->paged_owners() == 0 && !pick.empty() && E->widths()[pick[0]] == 0)
+        batch_rounds(E, {prompt, other, twice}, {pick[0], pick[0], pick[0]},
+                     "rounds of three sequences, plain, permuted paged sessions", -1, true);
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;
@@ -5663,6 +5924,61 @@ int main(int argc, char** argv) {
       auto block7 = make(dir + "/tiny_block7.flyx", backend, true, "dflash2", false, "", false, 512, kWidth);
       batch_rounds(block7.get(), {prompts[0], prompts[1]}, {0, 0}, "batched DFlash2 chains of 7 on a block of 7",
                    kWidth);
+    }
+  }
+  if (backend == "cuda" && plain->model().model_tree() != nullptr) {
+    // Hard zero-legacy-path guard for onboarded tree architectures (PR A invariant):
+    // unified skeleton load + unified execution loop + zero legacy shadow/new_planner/offload buffers.
+    auto check_zero_legacy = [&](const Engine& e, const std::string& label) {
+      check(e.unified_manifest_load(), label + ": took unified manifest load");
+      check(e.unified_loop_available(), label + ": runs unified execution loop");
+      check(e.plan_shadow() == nullptr, label + ": zero legacy plan_shadow");
+      check(!e.new_planner_active(), label + ": zero legacy new_planner");
+      check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
+      check(!e.api()->legacy_migratable_host_bytes, label + ": no legacy migration callback");
+      flyx_memory_info mi{};
+      check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
+                !mi.reclaimable_pinned,
+            label + ": zero legacy migration credits");
+    };
+    check_zero_legacy(*plain, "zero-legacy guard (plain)");
+    if (spec) check_zero_legacy(*spec, "zero-legacy guard (spec)");
+
+    // Unified --resource-plan-file (hand plan) guard: must route through UnifiedPlanner + PlanAllocator
+    // without activating legacy ForcedShape and must reproduce plain greedy tokens bit-for-bit.
+    if (!g["cases"].empty()) {
+      const auto& c0 = g["cases"][0];
+      const auto prompt = c0["prompt"].get<std::vector<int32_t>>();
+      const auto want = c0["tokens"].get<std::vector<int32_t>>();
+      const auto hp_path = std::filesystem::path(dir) /
+                           ("hand_plan_guard_" + (variant.empty() ? "default" : variant) + "_" +
+                            std::to_string(std::hash<std::string>{}(model)) + ".json");
+      {
+        std::ofstream f(hp_path, std::ios::binary | std::ios::trunc);
+        f << R"({"shape":{"rows":32,"order":"pass_by_pass","pass_rows":32},"default_keep":"resident","rules":[]})";
+      }
+      EngineOptions hp_opt;
+      hp_opt.backend = backend;
+      hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.speculative = false;
+      hp_opt.drafter = "none";
+      hp_opt.max_ctx = 512;
+      hp_opt.prefill_chunk = 32;
+      hp_opt.resource_plan_file = hp_path.string();
+      Engine hp_eng;
+      std::string hp_err;
+      const bool hp_loaded = hp_eng.load(model, hp_opt, &hp_err);
+      std::error_code ec;
+      std::filesystem::remove(hp_path, ec);
+      check(hp_loaded, "zero-legacy guard (hand plan load): " + hp_err);
+      if (hp_loaded) {
+        check_zero_legacy(hp_eng, "zero-legacy guard (hand plan pre-gen)");
+        Session hs(&hp_eng);
+        init_checked(hs);
+        const auto got = gen(hs, prompt, static_cast<int>(want.size())).tokens;
+        check(got == want, "zero-legacy guard (hand plan): greedy tokens == plain reference");
+        check_zero_legacy(hp_eng, "zero-legacy guard (hand plan post-gen)");
+      }
     }
   }
   return flyx::test::finish("golden_test");

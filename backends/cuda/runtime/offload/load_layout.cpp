@@ -12,6 +12,8 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/loader/layout.h"
+#include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -19,6 +21,152 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 namespace flyx::cuda {
+
+std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<char>& draft, int resident) {
+  if (resident == INT_MAX || stream_refusal(d)) return {};
+  std::vector<char> result(size_t(d.n_blocks), 0);
+  int layer = -1;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (draft[size_t(i)]) continue;
+    const auto kind = d.blocks[i].kind;
+    if (kind == FLYX_BLOCK_ATTN || kind == FLYX_BLOCK_GDN)
+      ++layer;
+    else if (kind != FLYX_BLOCK_MLP && kind != FLYX_BLOCK_MOE)
+      continue;
+    if (layer < resident) continue;
+    if (kind != FLYX_BLOCK_MOE) result[size_t(i)] = 1;
+    if (i > 0 && !draft[size_t(i - 1)]) {
+      const auto& prev = d.blocks[i - 1];
+      if (prev.kind == FLYX_BLOCK_HC && prev.hc.phase == FLYX_HC_MIX) result[size_t(i - 1)] = 1;
+    }
+  }
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_DV_LAYER) continue;
+    for (int base : {b.dv_layer.attn, b.dv_layer.mlp}) result.at(size_t(base)) = 0;
+  }
+  if (std::none_of(result.begin(), result.end(), [](char streamed) { return streamed; })) result.clear();
+  return result;
+}
+
+StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft,
+                               const BackendOptions& options) {
+  StreamEstimate out;
+  const auto& stream = out.blocks = streamed_blocks(d, draft, options.gpu_layers);
+  if (stream.empty()) return out;
+  out.host_weight.resize(size_t(d.n_weights));
+  std::vector<char> resident(size_t(d.n_weights), 0);
+  const DraftQuant hc_quant = resolve_hc_quant(d, draft, options);
+  auto weight = [&](int w) -> const flyx_weight& {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) throw std::runtime_error("invalid streamed linear weight");
+    return d.weights[w];
+  };
+  size_t next = 0, slot[2]{};
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    size_t image = 0;
+    auto plane = [&](size_t bytes) {
+      if (bytes) image = size_add(checkpoint_align(image), bytes);
+    };
+    auto stack = [&](std::initializer_list<int> weights, size_t expected_rows, size_t expected_cols,
+                     DraftQuant quant = DraftQuant::kNone) {
+      size_t nrows = 0, cols = 0;
+      for (int w : weights) {
+        const auto& source = weight(w);
+        check_linear_payload(source);
+        const auto& t = *source.t;
+        if (t.ndim != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 || (cols && cols != size_t(t.shape[1])))
+          throw std::runtime_error("invalid streamed linear dimensions");
+        (stream[size_t(i)] ? out.host_weight : resident)[size_t(w)] = 1;
+        cols = size_t(t.shape[1]);
+        nrows = size_add(nrows, size_t(t.shape[0]));
+        if (nrows > INT_MAX) throw std::runtime_error("streamed stack exceeds row limit");
+      }
+      if (nrows != expected_rows || cols != expected_cols || expected_rows > INT_MAX || expected_cols > INT_MAX)
+        throw std::runtime_error("streamed projection does not match block");
+      if (!stream[size_t(i)]) return;
+      enum Form { kBlocks, kFp4, kDense };
+      auto form = [&](int w) {
+        const int type = d.weights[w].t->dtype;
+        return options.packed_blocks && blocks_supported(type, int(cols)) ? kBlocks
+               : type == FLYX_DT_NVFP4 || type == FLYX_DT_GGML_NVFP4      ? kFp4
+                                                                           : kDense;
+      };
+      size_t weights_of[3] = {};
+      for (int w : weights)
+        weights_of[form(w)] = size_add(weights_of[form(w)], size_mul(size_t(d.weights[w].t->shape[0]), cols));
+      const size_t values = size_mul(nrows, cols);
+      if (quant == DraftQuant::kQ8 && cols % 32 == 0 && weights_of[kDense] == values) {
+        plane(values);
+        plane(size_mul(values / 32, sizeof(uint16_t)));
+        return;
+      }
+      const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
+      const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
+      if (major == kFp4) {
+        plane(values / 2);
+        plane(values / 16);
+        plane(nrows * sizeof(float));
+        return;
+      }
+      if (major == kDense) {
+        plane(size_mul(values, sizeof(bf16)));
+        return;
+      }
+      for (auto it = weights.begin(); it != weights.end();) {
+        const bool kept = form(*it) == kBlocks;
+        const int dtype = kept ? d.weights[*it].t->dtype : FLYX_DT_GGML_Q8_0;
+        const auto fmt = blocks_layout(dtype);
+        size_t rows = 0;
+        do {
+          rows = size_add(rows, size_t(d.weights[*it++].t->shape[0]));
+        } while (it != weights.end() && (kept ? d.weights[*it].t->dtype == dtype : form(*it) != kBlocks));
+        const size_t blocks = size_mul(rows, cols / size_t(fmt.values));
+        plane(size_mul(blocks, fmt.stride));
+        plane(size_mul(blocks, fmt.scales * sizeof(uint16_t)));
+      }
+    };
+    if (b.kind == FLYX_BLOCK_ATTN) {
+      const auto& a = b.attn;
+      const size_t q = size_mul(size_t(a.n_heads), size_t(a.head_dim));
+      const size_t kv = size_mul(size_t(a.n_kv), size_t(a.head_dim));
+      stack({a.q, a.k, a.v}, size_add(size_mul(a.gate == FLYX_GATE_NONE ? 1 : 2, q), size_mul(2, kv)), a.hidden);
+      stack({a.o}, a.hidden, q);
+      if (a.has_indexer)
+        stack({a.index_q, a.index_k}, size_mul(size_add(size_t(a.index_heads), 1), size_t(a.index_dim)), a.hidden);
+    } else if (b.kind == FLYX_BLOCK_GDN) {
+      const auto& g = b.gdn;
+      const size_t k = size_mul(size_t(g.nk), size_t(g.dk)), v = size_mul(size_t(g.nv), size_t(g.dv));
+      stack({g.qkv, g.z, g.b, g.a}, size_mul(2, size_add(k, size_add(v, size_t(g.nv)))), g.hidden);
+      stack({g.out}, g.hidden, v);
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      stack({b.mlp.gate, b.mlp.up}, size_mul(2, size_t(b.mlp.inter)), b.mlp.hidden);
+      stack({b.mlp.down}, b.mlp.hidden, b.mlp.inter);
+    } else if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_COLLAPSE)) {
+      const auto& hc = b.hc;
+      const size_t wide = size_mul(size_t(hc.hidden), size_t(hc.streams));
+      if (hc.phase == FLYX_HC_MIX && linear_stack_compatible(weight(hc.down), weight(hc.inject), options.packed_blocks)) {
+        stack({hc.down, hc.inject}, size_add(size_t(hc.rank), size_t(hc.streams)), wide, hc_quant);
+      } else {
+        stack({hc.down}, hc.rank, wide, hc_quant);
+        if (hc.phase == FLYX_HC_MIX) stack({hc.inject}, hc.streams, wide, hc_quant);
+      }
+      stack({hc.up}, wide, hc.rank, hc_quant);
+    } else if (b.kind == FLYX_BLOCK_EMBED)
+      resident.at(size_t(b.embed.table)) = 1;
+    else if (b.kind == FLYX_BLOCK_HEAD)
+      resident.at(size_t(b.head.w)) = 1;
+    if (image) {
+      auto& peak = slot[next++ % 2];
+      peak = std::max(peak, image);
+      out.host_bytes = size_add(out.host_bytes, image);
+    }
+  }
+  for (size_t w = 0; w < resident.size(); ++w)
+    if (resident[w]) out.host_weight[w] = 0;
+  out.ring_bytes = size_add(slot[0], slot[1]);
+  return out;
+}
 
 void LoadLayout::bounce_stream() {
   if (!stream.host_bytes || bounce_layers) return;
@@ -355,21 +503,16 @@ std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int g
   return split;
 }
 
-// The planner and the bound model share the topology check. A bf16 residual is checked after binding and is
-// incompatible with any MoE block, so it cannot affect the expert staging estimate.
-static const char* layer_major_refusal(const flyx_model_desc& d) {
-  for (int i = 0; i < d.n_states; ++i)
-    if (d.states[i].kind == FLYX_STATE_GDN) return "gated delta nets (snapshots inside a pass)";
+// The planner and the bound model share the topology check.
+const char* layer_major_refusal(const flyx_model_desc& d) {
   auto adapted = [](const auto& linears) {
     return std::any_of(std::begin(linears), std::end(linears), [](const flyx_lora& lora) { return lora.rank > 0; });
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_EAGLE4 ||
-        b.kind == FLYX_BLOCK_DV)
+    if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
+        b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
       return "an MTP, EAGLE-4 or DV drafter";
-    if (b.kind == FLYX_BLOCK_HC || b.kind == FLYX_BLOCK_PLE || (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer))
-      return "hyper-connections, PLE or an index projection";
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
@@ -396,10 +539,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
   LoadLayout plan;
-  if (o.prefill_layer_major != 0) {
-    if (d.n_states < 0 || (d.n_states && !d.states)) throw std::runtime_error("invalid offload model states");
-    plan.layer_major_refusal = layer_major_refusal(d);
-  }
+  plan.layer_major_refusal = layer_major_refusal(d);
   const bool hold_prefill = o.prefill_layer_major != 0 && !plan.layer_major_refusal;
   plan.experts.resize(size_t(d.n_weights));
   std::vector<char> draft(size_t(d.n_blocks), 0);
@@ -442,7 +582,12 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   const bool any_cold = std::any_of(d.blocks, d.blocks + d.n_blocks, [&](const flyx_block& b) {
     return b.kind == FLYX_BLOCK_MOE && requested_hot(b.moe) < b.moe.n_experts && cold_refusal(b.moe).empty();
   });
-  const bool mapped = any_cold && o.expert_direct && expert_pages_supported();
+  const bool movable = !o.layer_residency.empty();
+  const bool has_experts = std::any_of(d.blocks, d.blocks + d.n_blocks, [](const flyx_block& b) {
+    return b.kind == FLYX_BLOCK_MOE;
+  });
+  const bool exact_loan = o.expert_adapt && std::any_of(requested.begin(), requested.end(), [](int count) { return count >= 0; });
+  const bool mapped = (any_cold || ((movable || exact_loan) && has_experts)) && o.expert_direct && expert_pages_supported();
   if (exact && any_cold && o.expert_direct && !mapped)
     throw std::runtime_error("exact expert split requires mapped expert pages");
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -459,8 +604,12 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
         draft.at(size_t(b.kv_shared_mtp.first_layer + j)) = 1;
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;
-    if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.n_experts > kMoeRouteMaxExperts ||
-        f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK))
+    if (f.top_k > kMoeRouteMaxTopK || f.n_experts > kMoeRouteMaxExperts)
+      throw std::runtime_error("MoE block " + std::to_string(i) + ": " + std::to_string(f.top_k) + " of " +
+                               std::to_string(f.n_experts) +
+                               " experts a row, where the CUDA kernels route to up to " +
+                               std::to_string(kMoeRouteMaxTopK) + " of up to " + std::to_string(kMoeRouteMaxExperts));
+    if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.top_k < 1 || f.top_k > f.n_experts)
       throw std::runtime_error("invalid MoE dimensions");
     dimensions(f.router, {f.n_experts, f.hidden});
     check_linear_payload(weight(f.router));
@@ -484,11 +633,14 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     link(f.down, first(f));
   }
   plan.hot.assign(size_t(d.n_weights), o.gpu_experts);
+  plan.movable_experts.assign(size_t(d.n_weights), 0);
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
+    plan.can_place_experts = plan.can_place_experts ||
+                             (own(f) && (mapped || cpu_computes_experts(d, f)));
     if (exact) {
       const int hot = requested_hot(f);
       // (a layer no cold path takes, cold_refusal, keeps every expert: a split of it is refused with the reason)
@@ -496,7 +648,10 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
         throw std::runtime_error("exact expert split is unavailable for this layer: " + cold_refusal(f));
       if (hot < f.n_experts && (!own(f) || (!mapped && !cpu_computes_experts(d, f))))
         throw std::runtime_error("exact expert split is unavailable for this layer");
-      for (int w : projections(f)) plan.hot[w] = hot;
+      for (int w : projections(f)) {
+        plan.hot[w] = hot;
+        plan.movable_experts[w] = movable && mapped && requested[w] >= 0 && own(f) && cold_refusal(f).empty();
+      }
       continue;
     }
     // Every expert stays on the device: on every path where none takes the layer (cold_refusal: mapped pages
@@ -555,6 +710,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (!exact && any_cold && !mapped && o.expert_cpu_profile > 0 && o.keep_expert_archive && o.expert_adapt)
     read_cpu_profile(d, o, partner, plan);
   plan.layer_max_stride.assign(size_t(d.n_weights), 0);
+  plan.mapped_experts.assign(size_t(d.n_weights), 0);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
@@ -570,18 +726,48 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     for (const auto& bound : bounds)
       for (const int w : bound.weights)
         plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
-    if (plan.hot[first(f)] < f.n_experts) {
-      if (exact && mapped && !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
+    const bool has_cold = plan.hot[first(f)] < f.n_experts;
+    const bool can_lend_full = exact && mapped && (movable || o.expert_adapt) &&
+        requested[size_t(first(f))] >= 0 && own(f) &&
+        std::any_of(bounds.begin(), bounds.end(), [](const auto& b) {
+          return b.layout.payload_bytes() >= vmm_granularity();
+        });
+    const bool map_layer = mapped && (has_cold || can_lend_full);
+    if (!map_layer && plan.movable_experts[first(f)]) {
+      for (int w : projections(f)) plan.movable_experts[w] = 0;
+    }
+    const bool can_move = plan.movable_experts[first(f)];
+    if (map_layer) {
+      if (exact && !plan.movable_experts[first(f)] && !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
         throw std::runtime_error("exact expert split is not aligned to the mapped page granularity");
-      if (mapped)
-        plan.direct = true;
-      else
-        plan.cold.include(f.hidden, f.inter, f.top_k);
+      for (int w : projections(f)) plan.mapped_experts[size_t(w)] = 1;
+      plan.direct = true;
+    } else if (has_cold) {
+      plan.cold.include(f.hidden, f.inter, f.top_k);
+    }
+    if (can_move) {
+      plan.direct = true;
+      const size_t page = vmm_granularity();
+      const size_t requested = size_t(plan.hot[first(f)]);
+      size_t complete = e;
+      for (const auto& bound : bounds)
+        for (const size_t bytes : {bound.layout.payload_bytes(), bound.layout.scale_bytes(), bound.layout.e8_bytes(),
+                                   bound.layout.expert_scales * sizeof(float)}) {
+          const size_t stride = bytes / e;
+          if (!stride || (bytes < page && max_stride >= (page + e - 1) / e)) continue;
+          const size_t pages = mapped_plane_device_pages((bytes + page - 1) / page, stride, e, requested, page);
+          complete = std::min(complete, size_mul(pages, page) / stride);
+        }
+      // Each prefix needs all pages intersecting it. If every plane's
+      // minimum such prefix also covers the next slot, that slot cannot be
+      // kept cold at the driver's allocation granularity.
+      if (complete != requested)
+        throw std::runtime_error("exact expert count cannot be represented by mapped pages");
     }
     for (const auto& bound : bounds) {
       const int w = bound.weights.front();
-      if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
-          expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
+      if (map_layer && o.keep_expert_archive &&
+          (can_move || can_lend_full || expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k))) {
         const auto& projection = bound.layout;
         auto& slot = plan.prefill_slots[size_t(prompt_slot(f.separate_gate_up, bound.projection, hold_prefill))];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
@@ -595,13 +781,14 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       const auto& src = weight(w);
       const auto& layout = bound.layout;
       const size_t hot = std::min(e, size_t(plan.hot[w]));
-      if (plan.direct && hot < e) {
+      if (map_layer) {
         const size_t granule = vmm_granularity();
         plan.largest_plane = std::max(plan.largest_plane, layout.payload_bytes());
-        const size_t slots = mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
+        const size_t slots = can_move ? hot : mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
         for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.e8_bytes(),
                              layout.expert_scales * sizeof(float)}) {
-          if (bytes < granule && hot) {
+          if (bytes < granule &&
+              (plan.movable_experts[w] ? max_stride >= (granule + e - 1) / e : hot != 0)) {
             plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, bytes);
             continue;
           }
@@ -659,7 +846,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
       const auto& f = d.blocks[i].moe;
       const size_t hot = std::min(size_t(f.n_experts), size_t(plan.hot[first(f)]));
-      if (hot < size_t(f.n_experts)) {
+      if (plan.mapped_experts[size_t(first(f))]) {
         if (pairs.emplace(first(f), f.down).second) {
           const size_t n = f.n_experts;
           plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
@@ -743,7 +930,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   }
   // Where layer streaming does not take the description (stream_refusal) streamed_blocks names no block and every
   // layer stays on the device; a cap below the target's layers is told why at load.
-  plan.stream = estimate_stream(d, draft, o);
+  if (!movable) plan.stream = estimate_stream(d, draft, o);
   if (const char* why = o.gpu_layers != INT_MAX ? stream_refusal(d) : nullptr) {
     int layers = 0;
     for (int i = 0; i < d.n_blocks; ++i)
@@ -792,7 +979,7 @@ LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& optio
   // layers the GPU streams give up their pinned copy first (fit_pinned's first step: pageable, through a pinned ring),
   // so only expert pages that do not fit beside the ring leave the mapped path.
   if (plan.direct && plan.pinned_bytes > budget) plan.bounce_stream();
-  if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || plan.largest_plane < vmm_granularity())) {
+  if (plan.direct && (plan.pinned_bytes > budget || plan.largest_plane < vmm_granularity())) {
     char why[192];
     if (plan.pinned_bytes > budget)
       std::snprintf(why, sizeof why, "the experts' host pages (%.2f GiB) exceed the pinned host memory budget (%.2f GiB)",

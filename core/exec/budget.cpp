@@ -522,7 +522,11 @@ SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, cons
   SessionPlan short_plan{full.layout, {}, full.sizing_epoch};
   short_plan.layout.max_ctx = capacity;
   auto& size = short_plan.size;
+  if (api->kv_pool_usage) short_plan.layout.paged_kv = FLYX_PAGED_KV_SESSION;
   if (api->seq_size(bm, &short_plan.layout, &size) != 0) return full;
+  // Compare like-for-like leases. Full capacity already excludes shared pool pages.
+  if (api->kv_pool_usage && (size.paged || size.demand_device))
+    size.device = session_device_bill(size, true);
   if (full.layout.method == FLYX_KV_AUTO &&
       (std::min(size.strata_from, capacity) != std::min(full.size.strata_from, capacity) ||
        (capacity > full.size.strata_from && size.copies != full.size.copies))) return full;
@@ -689,24 +693,6 @@ bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& 
   const TierPlacer placer{api, bm, t, room, &b};
   std::string note;
   return placer.place(max_ctx > 0 ? max_ctx : budget.layout.max_ctx, layout, size, &note, false);
-}
-
-bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
-                        uint64_t speed, uint64_t copy_round) {
-  const flyx_seq_layout& l = budget.layout;
-  if (speed == 0 || copy_round < kCopyRoundFloor || l.copy_host <= 0 || l.method == FLYX_KV_READ_ALL ||
-      tiers.gpu >= 0 || tiers.copy_gpu >= 0 || budget.sessions_room == 0)
-    return false;
-  KvTiers t = tiers;
-  t.method = l.method;
-  t.method_arg = l.method_arg;
-  t.strata_from = l.strata_from;
-  const uint64_t room = budget.sessions_room > UINT64_MAX - speed ? UINT64_MAX : budget.sessions_room + speed;
-  flyx_seq_layout more{};
-  flyx_seq_size size{};
-  std::string why;
-  return tiered(api, bm, l.max_ctx, t, room, &more, &size, &why) && more.copy_host < l.copy_host &&
-         session_fits_host(size, budget.host_budget, budget.host_pageable_budget, budget.pinned_counted);
 }
 
 void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,

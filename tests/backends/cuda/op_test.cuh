@@ -419,6 +419,7 @@ void test_lora_kernels();
 void test_moe_lora();
 void test_grouped_conv();
 void test_fp4();
+void sweep_hybrid_split();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
@@ -453,6 +454,7 @@ void test_linear_f32_pass();
 void test_inkling2_shortconv();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_rel_prep_kv_sc();
+void test_inkling2_materialize_strata();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
