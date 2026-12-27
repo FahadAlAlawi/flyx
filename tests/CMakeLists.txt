@@ -144,6 +144,12 @@ function(flyx_finish_test_labels)
       set_property(TEST ${t} PROPERTY RESOURCE_GROUPS "gpus:1")
       set_property(TEST ${t} APPEND PROPERTY FIXTURES_REQUIRED gpu_preflight)
     endif()
+    # A release build (FLYX_TUNE_CANDIDATES off) refuses the measurement options and the shapes of tiny models that no
+    # released model has: a model test that comes to such a refusal is skipped (a build with the candidates runs it).
+    if("gpu" IN_LIST labels AND NOT FLYX_TUNE_CANDIDATES AND NOT t MATCHES "^cuda_(ops|loader)")
+      set_property(TEST ${t} PROPERTY SKIP_REGULAR_EXPRESSION
+                   "this build has the released models' shapes" "is not compiled in this build")
+    endif()
     if("smoke" IN_LIST labels OR (tier MATCHES "^(unit|tiny)$" AND NOT "gpu" IN_LIST labels))
       set_property(TEST ${t} APPEND PROPERTY LABELS quick)
     endif()
@@ -393,8 +399,8 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
-# Minutes of numpy on every core (half an hour on a busy machine: TIMEOUT) where its stamp is not its inputs' digest:
-# golden, as are the tests on its fixture, so that the quick preset never makes it.
+# Minutes of numpy on one core (more on a busy machine: TIMEOUT) where its stamp is not its inputs' digest: golden, as
+# are the tests on its fixture, so that the quick preset never makes it.
 set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS golden TIMEOUT 3600)
 # NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
 # backend here, CUDA's cases as their arguments say.
