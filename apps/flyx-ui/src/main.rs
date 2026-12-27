@@ -26,8 +26,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-const APP_ICON_PNG: &[u8] =
-    include_bytes!("../../flyx-server/dashboard/brand/apple-touch-icon.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const CONFIRM_DIALOG_KEY: &str = "flyx-global-confirm";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -399,7 +398,7 @@ impl FlyxConsoleApp {
         };
 
         let mut cmd = Command::new(&exe);
-        cmd.args(["serve", "--no-monitor", "--no-browser"])
+        cmd.args(["serve", "--no-monitor", "--ui", "none"])
             .env_remove("FLYX_UI_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -819,20 +818,25 @@ fn find_flyx_executable() -> Option<PathBuf> {
     None
 }
 
-/// Extracts `<base>` from `flyx-server: listening on http://..., the dashboard at <base>/`.
+/// Extracts `<base>` from `flyx-server: listening on http://<host>:<port> (local API at <base>)`
+/// or `flyx-server: listening on <base>`.
 fn extract_listening_url(line: &str) -> Option<String> {
-    let marker = "the dashboard at ";
-    let idx = line.find(marker)?;
-    let rest = line[idx + marker.len()..].trim();
-    let url = rest
-        .split_whitespace()
-        .next()?
-        .trim_end_matches(['/', ',', '.']);
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Some(url.to_owned())
-    } else {
-        None
+    let parse_url = |rest: &str| -> Option<String> {
+        let tok = rest.split_whitespace().next()?;
+        let url = tok.trim_end_matches(['/', ',', '.', ')', ';']);
+        let after = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))?;
+        (!after.is_empty()).then(|| url.to_owned())
+    };
+
+    if let Some(idx) = line.find("local API at ")
+        && let Some(url) = parse_url(&line[idx + "local API at ".len()..])
+    {
+        return Some(url);
     }
+    line.strip_prefix("flyx-server: listening on ")
+        .and_then(parse_url)
 }
 
 fn main() {
@@ -915,12 +919,36 @@ mod tests {
 
     #[test]
     fn extracts_listening_url_from_flyx_server_stderr() {
-        let line =
-            "flyx-server: listening on http://0.0.0.0:8080, the dashboard at http://127.0.0.1:8080/";
+        let lan_v4 =
+            "flyx-server: listening on http://0.0.0.0:8080 (local API at http://127.0.0.1:8080)";
         assert_eq!(
-            extract_listening_url(line).as_deref(),
+            extract_listening_url(lan_v4).as_deref(),
             Some("http://127.0.0.1:8080")
         );
+
+        let lan_v6 =
+            "flyx-server: listening on http://[::]:8080 (local API at http://[::1]:8080)";
+        assert_eq!(
+            extract_listening_url(lan_v6).as_deref(),
+            Some("http://[::1]:8080")
+        );
+
+        let loopback_v4 = "flyx-server: listening on http://127.0.0.1:8080";
+        assert_eq!(
+            extract_listening_url(loopback_v4).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        let loopback_v6 = "flyx-server: listening on http://[::1]:8080/";
+        assert_eq!(
+            extract_listening_url(loopback_v6).as_deref(),
+            Some("http://[::1]:8080")
+        );
+
+        let port_in_use =
+            "flyx-server: port 8080 is in use; listening on http://127.0.0.1:8081 instead";
+        assert_eq!(extract_listening_url(port_in_use), None);
+
         assert_eq!(extract_listening_url("unrelated log line"), None);
     }
 
