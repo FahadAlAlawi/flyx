@@ -16,11 +16,13 @@ using kv_storage::KvFormat;
 // of 256, an MLP in each layer.  Muse-Glimmer-1.5-30B: 52 layers, 32 query heads over 2 K/V heads of 128, an MLP in
 // each layer.  Inkling-2-Mini: 24 layers stored, its 12-layer core run three times (48 layers), 24 query heads over 8
 // K/V heads of 128, 128 experts in each layer.  Qwen4-35B-A3B: 40 layers (30 gated delta nets, 10 of attention), 16
-// query heads over 2 K/V heads of 256, 256 routed experts.
+// query heads over 2 K/V heads of 256, 256 routed experts.  Mistral 5 Nano (NemoChonk-Nano-95B-A7B): 40 layers, 8
+// of them attention with a sparse index (16 query heads over one K/V head of 256), 512 experts.
 constexpr ModelShape kQwen38_27B{"qwen35", 5120, 64, 24, 4, 256, 0};
 constexpr ModelShape kMuseGlimmer30B{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
 constexpr ModelShape kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128};
 constexpr ModelShape kQwen4_35B{"qwen4exp", 2048, 40, 16, 2, 256, 256};
+constexpr ModelShape kMistral5Nano{"nemochonk", 3072, 40, 16, 1, 256, 512};
 
 // Qwen3.8-27B: the 256K coding prompt and War and Peace, 8,192 positions from 236,000 tokens on.
 constexpr PrecisionRecord kRecords[] = {
@@ -32,11 +34,24 @@ constexpr PrecisionRecord kRecords[] = {
     {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.01241, 0.00777, 244192, 0, "code", true},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.00446, 0.00201, 244192, 0, "prose", true},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01488, 0.00777, 244192, 262144, "code", true},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00496, 0.00201, 244192, 262144, "prose", true},
     // Inkling-2-Mini: the same texts and positions.
     {kInkling2Mini, {KvFormat::fp8, false}, 0.01060, 0, 244192, 0, "code"},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.00301, 0, 244192, 0, "prose"},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", true},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", true},
+    // Muse-Glimmer-1.5-30B, whose own K/V are NVFP4: the same texts and positions.
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00946, 0, 244192, 0, "code"},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00444, 0, 244192, 0, "prose"},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00972, 0, 244192, 0, "code", true},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00511, 0, 244192, 0, "prose", true},
+    // Mistral 5 Nano over its own binary16 K/V, the index scores of its prompt passes in e4m3: the same texts and
+    // positions, against the backend's own rounding (its experts take 8-bit inputs alone).
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00224, 0, 244192, 0, "code", true},
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00172, 0, 244192, 0, "prose", true},
 };
 
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
