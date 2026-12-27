@@ -10,8 +10,15 @@
 //               on each kernel that can run them: blocks_q8 (k_gemm_blocks_q8 in the table's configuration, q8_tma
 //               off: the reference bits), q8_pass (gemm_q8_0_pass, called directly wherever K % 64 == 0, also under
 //               the 1,024 columns gemm_q8_0_pass_takes asks for), q8_tma (gemm_q8_0_tma, called directly),
-//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU), and
-//               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks).  Rows > 16.
+//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU),
+//               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks), and the per-row
+//               INT8 GEMM (other bits by design; dispatch's too on the layers option i8_row gives it): i8_row (the
+//               staged rows and the weights repacked a pass, gemm_i8_row_tma), i8_row_q8w (the staged rows repacked,
+//               the weights' codes converted in the GEMM's registers, gemm_i8_row_tma_q8w), i8_row_f32 (the float32
+//               rows quantized a row, the weights repacked), and each GEMM alone on operands repacked once
+//               (i8_row_gemm, i8_row_q8w_gemm; i8_row_q8w64 / i8_row_q8w128 on that tile).  hc_down_inj also times
+//               gemm_i8_row_tma_hc_down on each way (hc_down_fused: W repacked and the fused tile; hc_down_q8w: the
+//               q8w GEMM and the split; act in per-row INT8, y not its output: bits n/a).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_moe_scatter_rmsnorm (the same after a MoE: its 8 experts' rows
 //               weighted and the gated shared expert's added on the way), hc_down_silu_q8 (the stacked 260 x 8192
@@ -22,7 +29,10 @@
 //               (gemm_q8_0_tma_hc_mix reading hc_norm, or recomputing it from wide and inv_rms): hc_up_mix the up
 //               projection and mix alone (the act staged once), hc_block also the norm and its staging in 8 bits for
 //               the down projection (unfused: hc_norm then blocks_stage of it; fused: staged by the norm, no hc_norm),
-//               the down GEMM itself left out (the same in both).  Rows > 16; bits against unfused.
+//               the down GEMM itself left out (the same in both).  hc_up_mix also on bf16 streams (hc_wide16) with
+//               act in per-row INT8, gemm_i8_row_tma_hc_mix_wide16 on each way: i8_row_w (W repacked, the tile on its
+//               per-row form), i8_row_q8w (W's codes converted in the tile's registers).  Rows > 16; bits against
+//               unfused, i8_row_q8w's against i8_row_w's (other bits by design).
 //   router      the 256-expert router over 2048 (bf16 weights, softmax, top 8, weights normalized): route_round
 //               (linear_f32 + moe_route, rows <= 16: a round's), route_pass (linear_f32_pass + moe_route),
 //               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most),
@@ -52,11 +62,14 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
 
 using namespace flyx::cuda;
@@ -258,11 +271,33 @@ void bench_q8_prefill(const Args& a) {
     float* x = b.mem.floats(size_t(most) * sh.K, 31u, -1.f, 2.f);
     float* y = b.mem.zeroed<float>(size_t(most) * sh.N);
     const int runs = gemm_blocks_q8_runs(b.opt.tuning, sh.N, sh.K);
+    // The per-row INT8 GEMM's operands: a pass's rows and the weights in per-row codes and scales.
+    const bool i8_ok = gemm_i8_row_tma_supported() && sh.K % 64 == 0;
+    auto* a_row = b.mem.alloc<int8_t>(size_t(most) * sh.K);
+    auto* a_rs = b.mem.alloc<float>(size_t(most));
+    auto* w_row = b.mem.alloc<int8_t>(size_t(sh.N) * sh.K);
+    auto* w_rs = b.mem.alloc<float>(size_t(sh.N));
+    auto* act_i8 = b.mem.alloc<int8_t>(size_t(most) * kRank);
+    auto* act_rs = b.mem.alloc<float>(size_t(most));
+    auto* inject = b.mem.alloc<float>(size_t(most) * kStreams);
+    I8RowSplit q8w_split;
+    q8w_split.parts_bytes = size_t(16) << 20;
+    q8w_split.parts = b.mem.alloc<uint8_t>(q8w_split.parts_bytes);
+    q8w_split.count_n = 4096;
+    q8w_split.counts = b.mem.alloc<int>(size_t(q8w_split.count_n));
+    CK(cudaMemset(q8w_split.counts, 0, size_t(q8w_split.count_n) * sizeof(int)));
     CK(cudaDeviceSynchronize());
 
     struct Path {
       const char* name;
       std::function<bool(const BlockMat&, int)> run;  // false: it does not take this shape (nothing launched)
+      bool y = true;                                  // y its output (its bits compared)
+    };
+    const bool hc_down = std::string(sh.name) == "hc_down_inj";
+    const auto hc_route = [&](const BlockMat& W, int R, int route) {
+      return hc_down && i8_ok &&
+             gemm_i8_row_tma_hc_down(a_row, a_rs, W.data, W.scales, kRank, kStreams, sh.K, w_row, w_rs, y, q8w_split,
+                                     nullptr, act_i8, act_rs, inject, R, b.st, route);
     };
     const Launch L = b.launch(), LB = b.launch(&blocks_opt);
     const std::vector<Path> paths = {
@@ -301,6 +336,45 @@ void bench_q8_prefill(const Args& a) {
            return tma_ok && gemm_q8_0_tma(b.scratch.q8, b.scratch.q8_scale, W.data, W.scales, sh.N, sh.K, y, sh.N, R,
                                           false, runs, b.st, 128);
          }},
+        {"i8_row",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
+                  i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st) &&
+                  gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_f32",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_quant_f32(x, R, sh.K, a_row, a_rs, b.st) &&
+                  i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st) &&
+                  gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_q8w",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
+                  gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                      q8w_split, b.st);
+         }},
+        {"i8_row_q8w_gemm",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st);
+         }},
+        {"i8_row_gemm",
+         [&](const BlockMat&, int R) {
+           return i8_ok && gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_q8w64",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st, 0, 64);
+         }},
+        {"i8_row_q8w128",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st, 0, 128);
+         }},
+        {"hc_down_fused", [&](const BlockMat& W, int R) { return hc_route(W, R, 1); }, false},
+        {"hc_down_q8w", [&](const BlockMat& W, int R) { return hc_route(W, R, 2); }, false},
     };
     size_t at = 0;
     bool warmed = false;
@@ -323,9 +397,9 @@ void bench_q8_prefill(const Args& a) {
         }
         CK(cudaGetLastError());
         Row r{"q8_prefill", sh.name, p.name, R};
-        r.fnv = device_fnv1a(y, size_t(R) * sh.N);
+        r.fnv = p.y ? device_fnv1a(y, size_t(R) * sh.N) : 0;
         if (!ref) ref = r.fnv;
-        r.bits = r.fnv == ref ? (out.empty() ? "ref" : "same") : "DIFF";
+        r.bits = !p.y ? "n/a" : r.fnv == ref ? (out.empty() ? "ref" : "same") : "DIFF";
         r.s = time_op([&] { p.run(w[at++ % w.size()], R); }, b.st, a.reps);
         CK(cudaGetLastError());
         const double moved = double(wbytes) + double(R) * sh.K * (1.0 + 4.0 / 32) + double(R) * sh.N * 4;
@@ -533,6 +607,9 @@ void bench_hc_prefill(const Args& a) {
     float* inv = b.mem.zeroed<float>(size_t(most) * kStreams);
     float* gains = b.mem.zeroed<float>(size_t(most) * kWide);
     float* x = b.mem.zeroed<float>(size_t(most) * H);
+    int8_t *a_row = nullptr, *w_row = nullptr;  // the per-row INT8 paths' (hc_up_mix)
+    float *a_rs = nullptr, *w_rs = nullptr;
+    bf16* wide16 = nullptr;
     CK(cudaDeviceSynchronize());
     const Launch L = b.launch();
     const Scratch& sc = b.scratch;
@@ -566,6 +643,23 @@ void bench_hc_prefill(const Args& a) {
                {"fused_norm", [&](const BlockMat& W, int R) { up_mix(W, R, 1, false); }, act_q8 + 4.0 * (kWide + H)},
                {"fused_inv", [&](const BlockMat& W, int R) { up_mix(W, R, 2, false); },
                 act_q8 + 4.0 * (kWide + kStreams + H)}};
+      if (gemm_i8_row_tma_supported()) {
+        a_row = b.mem.zeroed<int8_t>(size_t(most) * kRank);
+        a_rs = b.mem.zeroed<float>(size_t(most));
+        w_row = b.mem.zeroed<int8_t>(size_t(kWide) * kRank);
+        w_rs = b.mem.zeroed<float>(kWide);
+        wide16 = b.mem.zeroed<bf16>(size_t(most) * kWide);
+        hc_rows_bf16(FLYX_HC_EXPAND, wide, wide16, nullptr, most, kStreams, H, b.st);
+        i8_row_quant_f32(act, most, kRank, a_row, a_rs, b.st);
+        for (const auto& [name, route] : {std::pair{"i8_row_w", 1}, std::pair{"i8_row_q8w", 2}})
+          paths.push_back({name, [&, route = route](const BlockMat& W, int R) {
+                             if (!gemm_i8_row_tma_hc_mix_wide16(a_row, a_rs, W.data, W.scales, wide16, norm_w, 0.f,
+                                                                inv, x, R, kStreams, H, kRank, w_row, w_rs, b.st,
+                                                                nullptr, nullptr, route))
+                               throw std::logic_error("qwen4 hc_up_mix: the per-row INT8 mix refused the shape");
+                           },
+                           kRank + 4.0 + 2.0 * kWide + 4.0 * (kStreams + H)});
+      }
     } else {
       paths = {{"unfused",
                 [&](const BlockMat& W, int R) {
@@ -601,8 +695,9 @@ void bench_hc_prefill(const Args& a) {
         CK(cudaGetLastError());
         Row r{"hc_prefill", op, p.name, R};
         r.fnv = device_fnv1a(x, size_t(R) * H);
-        if (!ref) ref = r.fnv;
-        r.bits = r.fnv == ref ? (out.empty() ? "ref" : "same") : "DIFF";
+        const bool new_ref = out.empty() || std::string(p.name) == "i8_row_w";
+        if (new_ref) ref = r.fnv;
+        r.bits = new_ref ? "ref" : r.fnv == ref ? "same" : "DIFF";
         r.s = time_op([&] { p.run(up[at++ % up.size()], R); }, b.st, a.reps);
         CK(cudaGetLastError());
         r.tflops = 2.0 * R * kWide * kRank / r.s.med / 1e6;
@@ -984,15 +1079,17 @@ void bench_experts(const Args& a) {
 
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
-    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
-                s.name, s.N, s.K, s.count);
+    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128, "
+                "i8_row, i8_row_f32, i8_row_q8w, i8_row_q8w_gemm, i8_row_gemm, i8_row_q8w64, i8_row_q8w128%s)\n",
+                s.name, s.N, s.K, s.count, std::string(s.name) == "hc_down_inj" ? ", hc_down_fused, hc_down_q8w" : "");
   std::printf("hc_decode  %-20s scatter + per-stream RMSNorm, staged in 8 bits, 4 x 2048\n", "hc_scatter_rmsnorm");
   std::printf("hc_decode  %-20s the same after a MoE: 8 experts' rows weighted + the gated shared expert's\n",
               "hc_moe_scatter_rmsnorm");
   std::printf("hc_decode  %-20s Q8_0 down | inject 260x8192 + SiLU\n", "hc_down_silu_q8");
   std::printf("hc_decode  %-20s Q8_0 up 8192x256 + sigmoid mix, next input staged in 8 bits\n", "hc_up_mix_q8");
   std::printf("hc_decode  %-20s the three back to back, x80 a token\n", "hc_full_block");
-  std::printf("hc_prefill %-20s up 8192x256 + mix: unfused, fused_norm, fused_inv (> 16 rows)\n", "hc_up_mix");
+  std::printf("hc_prefill %-20s up 8192x256 + mix: unfused, fused_norm, fused_inv, i8_row_w, i8_row_q8w (> 16 rows)\n",
+              "hc_up_mix");
   std::printf("hc_prefill %-20s norm + down's 8-bit input + up + mix: unfused, fused, x80 a pass\n", "hc_block");
   std::printf("router     %-20s linear_f32 + moe_route, 256 experts over 2048 (<= 16 rows)\n", "route_round");
   std::printf("router     %-20s linear_f32_pass + moe_route\n", "route_pass");

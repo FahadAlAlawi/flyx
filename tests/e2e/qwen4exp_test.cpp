@@ -2969,10 +2969,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_stage(FLYX_KV_FP8, "", "fp8+auto");
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 
-  // Wave 106a Bug #1 regression: hosted-QSA prefill with 17 <= R <= 511 (R=17, 24) past (keep + 1) * group - 1 on a
-  // model with Q8-input attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from
-  // kQsaCacheTile=8 tiling, must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with
-  // default hc_wide16 must match qsa_host=0 bit-for-bit.
+  // Hosted-QSA prefill in passes of more than 16 rows (R=17, 24) past (keep + 1) * group - 1 on a model with Q8-input
+  // attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from kQsaCacheTile=8 tiling,
+  // must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with default hc_wide16 must match
+  // qsa_host=0 bit-for-bit.
   if (fused) {
     const std::string q8_model = dir + "/qwen4_35b_q8.gguf";
     for (int stage_flag : {0, 1}) {
@@ -3037,7 +3037,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     }
   }
 
-  // Wave 106a Bug #2 regression: hosted-QSA forward_layer_major (sub_rows=128, R=384 > exact_window=8, 3 sub-passes)
+  // Hosted-QSA forward_layer_major (sub_rows=128, R=384 > exact_window=8, 3 sub-passes)
   // must join s->qsa_side.st before sub-pass j+1 writes the ring or fetches host_k/host_v, matching forward_nodes
   // (sub_rows=0) across both qsa_host_store=q4_0 and qsa_host_store=exact with qsa_window=4.
   {
@@ -3773,15 +3773,15 @@ std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_pro
 // Gate 2 on a hyper-connection's Q8_0 GEMMs (numerics.md F): one prompt pass of 700 rows on the tiny Qwen4 of HC rank
 // 256 with every matrix as Q8_0 blocks (qwen4_hc256_q8: hc_layer's prefill kernels, pass_up) gives its last row's
 // logits bit for bit with fusion=0, on float32 streams (hc_wide16=0: the bf16 streams are a fused pass's alone).  Under
-// tuning=defaults the per-row INT8 GEMM takes a GEMM's float32 rows from 512 rows, whatever rules the GPU's table
-// names, which fusion=0's GEMMs read.
+// i8_row=2 the per-row INT8 GEMM takes every Q8_0 GEMM's float32 rows (the file's are narrower than the default's
+// rule), which fusion=0's GEMMs read.
 void test_hc_q8_fusion(const std::string& dir) {
   const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
   auto last_logits = [&](bool fused) {
     EngineOptions opt = base_opts("cuda", fused);
     opt.max_ctx = 1024;
     opt.prefill_chunk = 1024;
-    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "tuning=defaults,hc_wide16=0";
+    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "i8_row=2,hc_wide16=0";
     Engine e;
     load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, std::string("qwen4_hc256_q8") + (fused ? "" : ", fusion=0"));
     require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");
@@ -3802,6 +3802,52 @@ void test_hc_q8_fusion(const std::string& dir) {
   for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
   check(differ == 0, "qwen4_hc256_q8: a pass of 700 rows, the last row's logits fusion=0's bits (" +
                          std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+}
+
+// Class K on a hyper-connection's per-row INT8 GEMMs (numerics.md K): on the same file and bf16 streams (the fused
+// pass's, hc_layer's per-row INT8 down and up projections of rank 256 by default), a prompt's last row gets the same
+// logits bit for bit whichever passes of more than 16 rows prefill it: one pass of 700 rows, 32 then 668, 384 then
+// 316, 672 then 28.  The last of these is the one whose own kernels make the last row's logits (a first pass's rows
+// reach them through the attention and the delta nets' states alone), on a scratch of 1,152 bytes a row with no room
+// for a projection's W in per-row form.  Under i8_row=2 too.
+void test_hc_pass_widths(const std::string& dir) {
+  const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
+  for (const std::string i8 : {"", "i8_row=2"}) {
+    EngineOptions opt = base_opts("cuda", true);
+    opt.max_ctx = 1024;
+    opt.prefill_chunk = 1024;
+    if (!i8.empty()) opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + i8;
+    const std::string what = "qwen4_hc256_q8" + (i8.empty() ? std::string() : ", " + i8);
+    Engine e;
+    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, what);
+    require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");
+    auto last_logits = [&](int split) {
+      require(split % e.prefill_align() == 0, "a split at the prefill alignment");
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      flyx_gen_params gen{};
+      if (split > 0)
+        require(e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data(), split, nullptr) == 0,
+                e.api()->last_error());
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data() + split, int(prompt.size()) - split, &gen) == 0,
+              e.api()->last_error());
+      flyx_round_result r{};
+      require(e.api()->read(s.seq(), &r) == 0, e.api()->last_error());
+      std::vector<float> z(size_t(e.model().desc().vocab));
+      require(e.api()->logits(s.seq(), 0, z.data()) == 0, e.api()->last_error());
+      return z;
+    };
+    const auto one = last_logits(0);
+    for (int split : {32, 384, 672}) {
+      const auto z = last_logits(split);
+      size_t differ = 0;
+      for (size_t i = 0; i < one.size(); ++i) differ += std::memcmp(&z[i], &one[i], 4) != 0;
+      check(differ == 0, what + ": prefill as passes of " + std::to_string(split) + " and " +
+                             std::to_string(int(prompt.size()) - split) + " rows, the last row's logits one pass's (" +
+                             std::to_string(differ) + " of " + std::to_string(one.size()) + " differ)");
+    }
+  }
 }
 
 // Sequences of a stack of hyper-connections share rounds (regions/batch_hc.cpp).  Qwen4-35B-A3B's shape (routed
@@ -4812,6 +4858,7 @@ int main(int argc, char** argv) {
     if (backend != "cuda") return 2;
     try {
       test_hc_q8_fusion(argv[1]);
+      test_hc_pass_widths(argv[1]);
       return flyx::test::finish("qwen4exp q8 fusion");
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "%s\n", ex.what());

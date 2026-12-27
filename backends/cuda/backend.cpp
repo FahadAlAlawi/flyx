@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/kept_state.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
@@ -1126,6 +1127,7 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
        }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
+      kernel_int_choice_opt("i8_row", &KernelOptions::i8_row, {"0", "1", "2"}),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;
@@ -1802,6 +1804,12 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       if (!supported(m.get(), b, &why)) return fail(why);
     t[2] = load_clock();
     settle_rows(m.get(), *desc);
+    // The probes of the sm_120a prompt GEMMs load their kernels' code (CUDA loads a kernel's at its first use): here,
+    // not in the first prompt.
+    if (m->need.q8 && m->opt.kernels.q8_tma) {
+      gemm_q8_0_tma_supported();
+      if (m->opt.kernels.i8_row) gemm_i8_row_tma_supported();
+    }
     init_qsa_stage_shape(m.get());
     alloc_batch(m.get());
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
