@@ -594,7 +594,15 @@ bool Generation::prefill() {
     in.score = &score_spec;
   }
   const bool sample = pass.last && !req_.prefill_only && !req_.score;
-  const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+  int rc = 0;
+  {
+    // The next pass's bind compiles while this pass runs, reading this generation's plan and the allocator that
+    // resource_plan_mu guards.  `compiling` joins it as this block ends, however the pass ends (a throw too), and so
+    // before the lock is let go.
+    const exec::PlanAllocator::CompilingAhead compiling =
+        unified_active_ && !pass.last ? compile_next_pass_ahead() : exec::PlanAllocator::CompilingAhead{};
+    rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+  }
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, is_oom_rc(rc));
   if (pass.last && req_.score) {
@@ -1759,7 +1767,7 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
       const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false),
-                                                           unified_prefill_plan_, *out);
+                                                           unified_prefill_plan_, *out, *sched.split);
       if (prep.ok) return adopt(prep);
       if (prep.failure != exec::PrepareFailure::rejected || recomputed)
         return fail(prep.error, reset, exec::is_backend_oom(prep.failure));
@@ -1833,6 +1841,15 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
     return adopt(prep.allocated);
   }
+}
+
+exec::PlanAllocator::CompilingAhead Generation::compile_next_pass_ahead() {
+  const plan::PrefillPassSchedule& sched = prefill_schedule_;
+  plan::PrefillPassCursor at = sched.cursor;
+  plan::PrefillPass next;
+  if (!sched.split || !sched.split->next(&at, &next)) return {};
+  return unified_loop_.compile_prefill_pass_ahead(unified_work_batch(next.rows, next.pos, false), unified_prefill_plan_,
+                                                  next, *sched.split);
 }
 
 void Generation::end_prefill_timing() {
