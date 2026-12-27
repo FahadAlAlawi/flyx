@@ -3,20 +3,25 @@
 //! Desktop console runner, CLI parsing, local `flyx serve` launcher, and C ABI
 //! entry point (`flyx_ui_run`) for embedding in `flyx-standalone`.
 
+use crate::api::client::{ApiClient, ApiError};
 use crate::api::types::{CloseDeviceAppRequest, DeviceMemKind};
 use crate::api::worker::{BackendWorker, RepaintSignal, WorkerCommand};
+use crate::components::closing::{self, Closing};
+use crate::components::connection::{render_connection, render_notice_bar};
 use crate::components::hints::render_hints;
+use crate::components::kit;
 use crate::components::sidebar::render_sidebar;
-use crate::components::topbar::{render_notice_bar, render_topbar};
+use crate::components::topbar::render_topbar;
 use crate::components::vram_modal::render_vram_modal;
-use crate::format::gb_bytes;
+use crate::format::{gb, gb2};
 use crate::i18n::{Lang, t};
 use crate::pages;
-use crate::state::{AppState, ConfirmAction, Tab};
+use crate::state::{AppState, ConfirmAction, ModelView, Tab};
 use crate::telemetry::display_phase;
 use crate::theme::{self, FlyxPalette, ThemeMode};
+use crate::tray::{self, Tray, TrayAction, TrayClicks};
 use cpui::{
-    App, AppControl, Bitmap, IconName, Locale, Options, Shortcut, Ui, Waker, Window,
+    App, AppControl, Bitmap, Locale, Options, Shortcut, Ui, Waker, Window,
 };
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -170,8 +175,8 @@ impl RepaintSignal for CpuiRepaintSignal {
 
 enum LocalServerMsg {
     ListeningUrl(String),
-    StatusLine(String),
-    Exited(String),
+    /// It ended, with the last error it wrote.
+    Exited(Option<String>),
 }
 
 #[cfg(windows)]
@@ -309,13 +314,19 @@ impl Drop for ManagedLocalServer {
     }
 }
 
-struct FlyxConsoleApp {
+/// The console: its state, worker and the local server it may have started.
+pub struct FlyxConsoleApp {
     state: AppState,
     builtin_self_serve: bool,
     waker: Option<Waker>,
     last_window_visible: bool,
     last_locale: Option<Lang>,
     managed_server: Option<ManagedLocalServer>,
+    /// Shown while the console waits in the background.
+    tray: Option<Tray>,
+    tray_clicks: Option<TrayClicks>,
+    /// The server's answer to being told to end.
+    stopping: Option<Receiver<Result<(), ApiError>>>,
 }
 
 impl FlyxConsoleApp {
@@ -327,7 +338,26 @@ impl FlyxConsoleApp {
             last_window_visible: true,
             last_locale: None,
             managed_server: None,
+            tray: None,
+            tray_clicks: None,
+            stopping: None,
         }
+    }
+
+    /// The console on `url` opened at `page`, for a host that draws it without a window
+    /// ([`cpui::Offscreen`]).
+    #[doc(hidden)]
+    pub fn for_offscreen(url: &str, page: &str, lang: &str, theme: &str) -> Self {
+        Self::new(
+            AppState::from_store_and_overrides(
+                Some(url.to_owned()),
+                Tab::from_str_opt(page),
+                Lang::from_code(lang),
+                ThemeMode::from_str_opt(theme),
+                None,
+            ),
+            false,
+        )
     }
 
     fn ensure_worker_started(&mut self, waker: Waker) {
@@ -342,6 +372,7 @@ impl FlyxConsoleApp {
     }
 
     fn poll_managed_server(&mut self) {
+        let lang = self.state.lang;
         if self.state.start_local_server_requested {
             self.state.start_local_server_requested = false;
             self.spawn_local_flyx_serve();
@@ -352,32 +383,28 @@ impl FlyxConsoleApp {
                 srv.stop();
             }
             self.state.local_server_running = false;
-            self.state.server_spawn_status = Some("Stopped local flyx serve.".to_owned());
+            self.state.server_spawn_status = Some(t(lang, "The local server stopped.").into_owned());
         }
 
-        let mut exited_msg: Option<String> = None;
+        let mut exited: Option<Option<String>> = None;
         let mut new_url: Option<String> = None;
-        let mut status_msg: Option<String> = None;
         if let Some(srv) = &self.managed_server {
             while let Ok(msg) = srv.rx.try_recv() {
                 match msg {
                     LocalServerMsg::ListeningUrl(u) => new_url = Some(u),
-                    LocalServerMsg::StatusLine(s) => status_msg = Some(s),
-                    LocalServerMsg::Exited(e) => exited_msg = Some(e),
+                    LocalServerMsg::Exited(error) => exited = Some(error),
                 }
             }
         }
-        if let Some(s) = status_msg {
-            self.state.server_spawn_status = Some(s);
-        }
         if let Some(url) = new_url {
-            self.state.server_spawn_status = Some(format!("Local server listening at {url}"));
+            self.state.server_spawn_status = None;
             self.state.apply_server_url(url);
         }
-        if let Some(e) = exited_msg {
+        if let Some(error) = exited {
             self.managed_server = None;
             self.state.local_server_running = false;
-            self.state.server_spawn_status = Some(e);
+            let stopped = || t(lang, "The local server stopped.").into_owned();
+            self.state.server_spawn_status = Some(error.unwrap_or_else(stopped));
         }
     }
 
@@ -385,14 +412,10 @@ impl FlyxConsoleApp {
         if self.managed_server.is_some() {
             return;
         }
+        let lang = self.state.lang;
         let Some(exe) = resolve_local_serve_executable(self.builtin_self_serve) else {
-            self.state.server_spawn_status = Some(if self.builtin_self_serve {
-                "Could not determine current executable path. Start `flyx serve` manually."
-                    .to_owned()
-            } else {
-                "Could not find `flyx` beside flyx-ui or on PATH. Start `flyx serve` manually."
-                    .to_owned()
-            });
+            let missing = "flyx was not found beside this app or on PATH. Start flyx serve yourself.";
+            self.state.server_spawn_status = Some(t(lang, missing).into_owned());
             return;
         };
 
@@ -418,6 +441,7 @@ impl FlyxConsoleApp {
                 let _ = thread::Builder::new()
                     .name("flyx-local-serve".to_owned())
                     .spawn(move || {
+                        let mut error = None;
                         if let Some(pipe) = stderr {
                             let reader = BufReader::new(pipe);
                             for line in reader.lines().map_while(Result::ok) {
@@ -426,17 +450,12 @@ impl FlyxConsoleApp {
                                     if let Some(ref w) = waker {
                                         w.wake();
                                     }
-                                } else if line.contains("error:") || line.contains("listening on") {
-                                    let _ = tx.send(LocalServerMsg::StatusLine(line));
-                                    if let Some(ref w) = waker {
-                                        w.wake();
-                                    }
+                                } else if line.contains("error:") {
+                                    error = Some(line);
                                 }
                             }
                         }
-                        let _ = tx.send(LocalServerMsg::Exited(
-                            "Local flyx serve process exited.".to_owned(),
-                        ));
+                        let _ = tx.send(LocalServerMsg::Exited(error));
                         if let Some(ref w) = waker {
                             w.wake();
                         }
@@ -453,13 +472,65 @@ impl FlyxConsoleApp {
                 });
                 self.state.local_server_running = true;
                 self.state.server_spawn_status =
-                    Some(format!("Starting {} serve…", exe.display()));
+                    Some(t(lang, "Starting the local server…").into_owned());
             }
             Err(err) => {
-                self.state.server_spawn_status =
-                    Some(format!("Failed to start {}: {err}", exe.display()));
+                let failed = t(lang, "The local server did not start");
+                self.state.server_spawn_status = Some(format!("{failed}: {err}"));
             }
         }
+    }
+
+    /// Ends the console, and the server it started if there is one.
+    fn finish(&mut self, app: &mut AppControl<'_>) {
+        if let Some(worker) = self.state.worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut srv) = self.managed_server.take() {
+            srv.stop();
+        }
+        app.quit();
+    }
+
+    /// Carries out what closing the window came to, once chosen.
+    fn carry_out_closing(&mut self, ui: &mut Ui<'_>) {
+        match self.state.closing {
+            Some(Closing::ToBackground) => {
+                self.state.closing = None;
+                if tray::HAS_TRAY {
+                    let waker = ui.waker();
+                    self.tray_clicks.get_or_insert_with(|| TrayClicks::listen(&waker));
+                    let icon = Bitmap::from_png(APP_ICON_PNG).ok();
+                    self.tray = icon.and_then(|icon| Tray::show(self.state.lang, &icon));
+                }
+                // Hidden only where something brings it back.
+                if self.tray.is_some() {
+                    ui.hide_window();
+                } else {
+                    ui.minimize_window();
+                }
+            }
+            Some(Closing::Stopping) => self.stop_server(ui.waker()),
+            _ => {}
+        }
+    }
+
+    fn stop_server(&mut self, waker: Waker) {
+        if self.stopping.is_some() {
+            return;
+        }
+        let client = ApiClient::new(&self.state.server_url, self.state.api_key.clone());
+        let (tx, rx) = mpsc::channel();
+        self.stopping = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(client.stop_server().map(drop));
+            waker.wake();
+        });
+    }
+
+    fn leave_background(&mut self, app: &mut AppControl<'_>) {
+        self.tray = None;
+        app.focus_window(Window::MAIN);
     }
 
     fn update_window_title(&self, ui: &mut Ui<'_>) {
@@ -506,19 +577,56 @@ impl FlyxConsoleApp {
     }
 }
 
+impl FlyxConsoleApp {
+    /// The page chosen, under the notice or hint the server's state calls for.
+    fn render_page(&mut self, ui: &mut Ui<'_>, full_height: bool) {
+        let state = &mut self.state;
+        let page = ui.column().pl(12).pr(20).pt(8).pb(20).gap(16);
+        let page = if full_height { page.fill() } else { page.w_fill() };
+        page.children(|ui| {
+            if awaits_server(state) {
+                render_connection(ui, state);
+                return;
+            }
+            render_notice_bar(ui, state);
+            render_hints(ui, state);
+            render_active_page(ui, state);
+        });
+    }
+}
+
 impl App for FlyxConsoleApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.ensure_worker_started(app.waker());
 
         if app.windows().is_empty() {
-            if let Some(worker) = self.state.worker.take() {
-                worker.shutdown();
-            }
-            if let Some(mut srv) = self.managed_server.take() {
-                srv.stop();
-            }
-            app.quit();
+            self.finish(app);
             return;
+        }
+
+        while let Some(action) = self.tray_clicks.as_ref().and_then(TrayClicks::next) {
+            match action {
+                TrayAction::Open => self.leave_background(app),
+                TrayAction::Quit => {
+                    self.state.closing = Some(Closing::Stopping);
+                    self.stop_server(app.waker());
+                }
+            }
+        }
+        if app.reopened() && self.tray.is_some() {
+            self.leave_background(app);
+        }
+        match self.stopping.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            None => {}
+            Some(Ok(())) => {
+                self.finish(app);
+                return;
+            }
+            Some(Err(why)) => {
+                self.stopping = None;
+                self.state.closing = Some(Closing::Failed(why.message));
+                self.leave_background(app);
+            }
         }
 
         let visible = app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
@@ -544,56 +652,48 @@ impl App for FlyxConsoleApp {
 
         let palette = FlyxPalette::from_ui(ui);
 
-        ui.column().fill().bg(palette.bg).children(|ui| {
-            // Top bar (48 px)
-            render_topbar(ui, &mut self.state);
+        // Without the system's frame, Linux draws no edge around the window; Windows and macOS do.
+        let edge = cfg!(target_os = "linux") && !ui.window_maximized();
+        ui.column()
+            .fill()
+            .bg(palette.bg)
+            .when(edge, |c| c.border(1, palette.border))
+            .children(|ui| {
+                render_topbar(ui, &mut self.state);
+                ui.row().fill().items_stretch().children(|ui| {
+                    render_sidebar(ui, &mut self.state);
 
-            // Body: Sidebar + Main page area
-            ui.row().fill().items_stretch().children(|ui| {
-                render_sidebar(ui, &mut self.state);
-
-                let full_height_page = matches!(
-                    self.state.tab,
-                    Tab::Chat | Tab::Requests | Tab::Logs
-                );
-                let show_offline_card = self.state.offline
-                    && self.state.telemetry.is_none()
-                    && !matches!(self.state.tab, Tab::Settings | Tab::Chat);
-
-                if full_height_page {
-                    ui.column().fill().p(16).gap(12).children(|ui| {
-                        if !show_offline_card {
-                            render_notice_bar(ui, &mut self.state);
-                        }
-                        render_hints(ui, &mut self.state);
-                        if show_offline_card {
-                            render_offline_connect_card(ui, &mut self.state);
-                        } else {
-                            render_active_page(ui, &mut self.state);
-                        }
-                    });
-                } else {
-                    ui.scroll().fill().children(|ui| {
-                        ui.column().w_fill().p(16).gap(14).children(|ui| {
-                            if !show_offline_card {
-                                render_notice_bar(ui, &mut self.state);
-                            }
-                            render_hints(ui, &mut self.state);
-                            if show_offline_card {
-                                render_offline_connect_card(ui, &mut self.state);
-                            } else {
-                                render_active_page(ui, &mut self.state);
-                            }
-                        });
-                    });
-                }
+                    // The chat, the request log, the server log and the model library fill the window's
+                    // height, scrolling inside; the other pages scroll whole.
+                    let full_height = match self.state.tab {
+                        Tab::Chat | Tab::Requests | Tab::Logs => true,
+                        Tab::Model if self.state.model.view == ModelView::Library => true,
+                        _ => awaits_server(&self.state),
+                    };
+                    if full_height {
+                        ui.column().fill().children(|ui| self.render_page(ui, true));
+                    } else {
+                        ui.scroll().fill().children(|ui| self.render_page(ui, false));
+                    }
+                });
             });
-        });
 
         // Global modals
         render_vram_modal(ui, &mut self.state);
         render_confirm_dialog(ui, &mut self.state);
+        closing::render(ui, &mut self.state);
+        self.carry_out_closing(ui);
     }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        // Already out of sight, only the system asks: it is ending the console.
+        self.tray.is_some() || closing::requested(&mut self.state)
+    }
+}
+
+/// Whether the page has nothing to show before the server first answers.
+fn awaits_server(state: &AppState) -> bool {
+    state.telemetry.is_none() && !matches!(state.tab, Tab::Settings | Tab::Chat)
 }
 
 fn render_active_page(ui: &mut Ui<'_>, state: &mut AppState) {
@@ -608,70 +708,59 @@ fn render_active_page(ui: &mut Ui<'_>, state: &mut AppState) {
     }
 }
 
-fn render_offline_connect_card(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
-    let mut apply_url = false;
-    let mut start_local = false;
-
-    ui.column()
-        .w_fill()
-        .max_w(620)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .p(20)
-        .gap(12)
-        .children(|ui| {
-            ui.row().gap(10).items_center().children(|ui| {
-                ui.icon(IconName::Server).size(20).text_color(palette.accent);
-                ui.heading(t(lang, "Connect to flyx-server"));
-            });
-            ui.text(t(
-                lang,
-                "No FLYX server answered at the configured address. Start a local server or point to a running instance.",
-            ))
-            .muted()
-            .w_fill();
-
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                let inp = ui
-                    .text_input(&mut state.server_url_draft)
-                    .placeholder("http://127.0.0.1:8080")
-                    .w_fill()
-                    .response();
-                if inp.submitted() {
-                    apply_url = true;
-                }
-                if ui.button(t(lang, "Connect")).outline().clicked() {
-                    apply_url = true;
-                }
-            });
-
-            if state.is_loopback_server() {
-                ui.row().gap(8).items_center().children(|ui| {
-                    if ui
-                        .button(t(lang, "Start local flyx serve"))
-                        .primary()
-                        .icon(IconName::Play)
-                        .disabled(state.local_server_running)
-                        .clicked()
-                    {
-                        start_local = true;
-                    }
-                    if let Some(ref st) = state.server_spawn_status {
-                        ui.text(st).text_sm().muted();
-                    }
-                });
-            }
-        });
-
-    if apply_url {
-        let url = state.server_url_draft.clone();
-        state.apply_server_url(url);
-    }
-    if start_local {
-        state.start_local_server_requested = true;
+/// The question an action asks before it runs, what it does, its button and whether it destroys.
+fn confirm_text(
+    state: &AppState,
+    action: &ConfirmAction,
+) -> (String, Vec<String>, &'static str, bool) {
+    let tm = state.telemetry.as_ref();
+    let asked = tm.map_or(0, |tm| tm.state.running + tm.state.queued);
+    let stopped = (asked > 0).then(|| format!("{asked} running or waiting request(s) are stopped."));
+    match action {
+        ConfirmAction::ReloadModel(want) => {
+            let loaded = tm.and_then(|tm| tm.load.loaded.as_ref());
+            let served = tm.and_then(|tm| tm.model.id.as_deref()).unwrap_or(&want.model);
+            let (title, does, confirm) = if loaded.is_none_or(|l| l.model == want.model) {
+                let does = if loaded.is_none_or(|l| *l == **want) {
+                    format!("{served} is unloaded and loaded again with the same settings.")
+                } else {
+                    format!("{served} is unloaded first; its GPU memory comes back before the new one loads.")
+                };
+                (format!("Reload {served} with these settings?"), does, "Reload")
+            } else {
+                let does = format!("{served} is unloaded first; its GPU memory comes back before the new one loads.");
+                (format!("Switch to {}?", want.model), does, "Switch")
+            };
+            (title, stopped.into_iter().chain([does]).collect(), confirm, false)
+        }
+        ConfirmAction::UnloadModel(name) => {
+            let does =
+                format!("{name} leaves the GPU; requests get 503 until a model is loaded again.");
+            let lines = stopped.into_iter().chain([does]).collect();
+            (format!("Unload {name}?"), lines, "Unload", true)
+        }
+        ConfirmAction::ForceQuitApp { name, kind, .. } => {
+            let memory = match kind {
+                DeviceMemKind::Vram => "GPU memory",
+                DeviceMemKind::Ram => "memory",
+            };
+            let lines = vec![
+                format!("Any unsaved work in {name} may be lost."),
+                format!("All processes of {name} will be ended to free {memory}."),
+            ];
+            (format!("Force quit {name}?"), lines, "Force quit", true)
+        }
+        ConfirmAction::DeleteCached { name, size_bytes } => {
+            let size = if *size_bytes < 100_000_000 { gb2(*size_bytes) } else { gb(*size_bytes) };
+            let does = format!(
+                "{name} ({size} GB) is removed from the Hugging Face cache, freeing its space."
+            );
+            (format!("Delete {name}?"), vec![does], "Delete", true)
+        }
+        ConfirmAction::ClearAllChats(count) => {
+            let does = format!("{}: {count}", t(state.lang, "Conversations that will be deleted"));
+            ("Delete the whole history?".to_owned(), vec![does], "Delete all", true)
+        }
     }
 }
 
@@ -688,65 +777,14 @@ fn render_confirm_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
     }
 
     let lang = state.lang;
-    let (title, desc, confirm_label, danger) = match &action {
-        ConfirmAction::ReloadModel(want) => (
-            format!("Reload {}?", want.model),
-            format!(
-                "{} is unloaded and loaded again with the same settings.",
-                want.model
-            ),
-            t(lang, "Reload").into_owned(),
-            false,
-        ),
-        ConfirmAction::UnloadModel(name) => (
-            format!("Unload {name}?"),
-            format!(
-                "{name} leaves the GPU; requests get 503 until a model is loaded again."
-            ),
-            t(lang, "Unload").into_owned(),
-            true,
-        ),
-        ConfirmAction::ForceQuitApp { name, kind, .. } => {
-            let mem_txt = match kind {
-                DeviceMemKind::Vram => "GPU memory",
-                DeviceMemKind::Ram => "memory",
-            };
-            (
-                format!("Force quit {name}?"),
-                format!(
-                    "Any unsaved work in {name} may be lost. All processes of {name} will be ended to free {mem_txt}."
-                ),
-                t(lang, "Force quit").into_owned(),
-                true,
-            )
-        }
-        ConfirmAction::DeleteCached { name, size_bytes } => (
-            format!("Delete {name}?"),
-            format!(
-                "{name} ({}) is removed from the Hugging Face cache, freeing its space.",
-                gb_bytes(*size_bytes)
-            ),
-            t(lang, "Delete").into_owned(),
-            true,
-        ),
-        ConfirmAction::ClearAllChats(count) => (
-            t(lang, "Delete the whole history?").into_owned(),
-            format!("{count} conversations kept in this console will be deleted."),
-            t(lang, "Delete all").into_owned(),
-            true,
-        ),
-    };
-
-    let mut dlg = ui
-        .alert_dialog(CONFIRM_DIALOG_KEY, title)
-        .description(desc)
-        .cancel(t(lang, "Cancel"))
-        .confirm(confirm_label);
-    if danger {
-        dlg = dlg.danger();
-    }
-
-    let confirmed = dlg.confirmed();
+    let (title, lines, confirm, danger) = confirm_text(state, &action);
+    let lines: Vec<_> = lines.iter().map(|line| t(lang, line)).collect();
+    let confirmed = ui.with_theme(kit::dialog_theme(ui), |ui| {
+        let dialog = ui.alert_dialog(CONFIRM_DIALOG_KEY, t(lang, &title));
+        let dialog = dialog.description(lines.join("\n"));
+        let dialog = dialog.cancel(t(lang, "Cancel")).confirm(t(lang, confirm));
+        if danger { dialog.danger() } else { dialog }.confirmed()
+    });
     if confirmed {
         state.confirm_action = None;
         match action {
@@ -886,8 +924,12 @@ where
         .size(1280, 820)
         .min_size(900, 600)
         .centered()
+        // The top bar is the title bar: macOS lays its window buttons over it, elsewhere it draws its own.
+        .decorations(cfg!(target_os = "macos"))
+        .integrated_title_bar(true)
         .app_id("dev.flyx.desktop")
         .themes(theme::light_theme(), theme::dark_theme())
+        .fonts(theme::fonts())
         .appearance(state.theme_mode.to_appearance())
         .locale(lang_to_cpui_locale(state.lang));
 
@@ -976,7 +1018,53 @@ pub unsafe extern "C" fn flyx_ui_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::types::LoadWant;
     use std::ffi::{c_char, c_int};
+
+    #[test]
+    fn confirm_dialogs_say_what_the_action_does_in_every_language() {
+        let mut state = FlyxConsoleApp::for_offscreen("", "", "en", "").state;
+        let served = LoadWant { model: "acme/A".into(), ..Default::default() };
+        let mut tm = crate::api::types::TelemetrySnapshot::default();
+        tm.model.id = Some("A".into());
+        tm.load.loaded = Some(served.clone());
+        tm.state.running = 1;
+        state.telemetry = Some(tm);
+
+        let reload = |want: LoadWant| ConfirmAction::ReloadModel(Box::new(want));
+        let changed = LoadWant { drafters: vec!["mtp".into()], ..served.clone() };
+        let other = LoadWant { model: "acme/B".into(), ..Default::default() };
+        let cases = [
+            (reload(served), "Reload A with these settings?", "same settings"),
+            (reload(changed), "Reload A with these settings?", "is unloaded first"),
+            (reload(other), "Switch to acme/B?", "is unloaded first"),
+            (ConfirmAction::UnloadModel("A".into()), "Unload A?", "leaves the GPU"),
+            (
+                ConfirmAction::DeleteCached { name: "A".into(), size_bytes: 12_000_000 },
+                "Delete A?",
+                "(0.01 GB)",
+            ),
+            (
+                ConfirmAction::ForceQuitApp {
+                    id: "1".into(),
+                    name: "App".into(),
+                    kind: DeviceMemKind::Ram,
+                },
+                "Force quit App?",
+                "to free memory.",
+            ),
+        ];
+        for (action, asks, does) in cases {
+            let (title, lines, confirm, _) = confirm_text(&state, &action);
+            assert_eq!(title, asks);
+            assert!(lines.last().unwrap().contains(does), "{lines:?}");
+            for &lang in Lang::ALL.iter().filter(|&&lang| lang != Lang::En) {
+                for said in lines.iter().chain([&title]).map(String::as_str).chain([confirm]) {
+                    assert_ne!(t(lang, said), said, "{lang:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_cli_flags_and_rejects_invalid_values() {

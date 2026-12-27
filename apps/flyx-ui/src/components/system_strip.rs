@@ -1,396 +1,260 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Live 120-second system resource strip (CPU, RAM, Disk, PCIe, GPU, VRAM)
-//! with synchronized hover readout and click-to-manage VRAM/RAM.
+//! The machine over the last two minutes: a cell each for CPU, RAM, disk, PCIe, GPU and VRAM
+//! with the figure now, its chart and a line of detail, all read at the time pointed at.
 
-use crate::api::types::DeviceMemKind;
-use crate::components::charts::{nearest_point, render_system_tile_chart};
+use crate::components::charts::{
+    Swatch, TileChart, chart_head, legend, nearest_point, render_tile_chart,
+};
+use crate::components::kit::{clipped, hairline, panel};
 use crate::format::{
     GIB, clock_hms, fmt_num, gib_of, nice_top, now_unix_s, rate_bytes_s, rate_pair_bytes_s,
 };
-use crate::i18n::t;
+use crate::i18n::{Lang, t};
 use crate::state::AppState;
+use crate::telemetry::MachineSample;
 use crate::theme::FlyxPalette;
-use cpui::{IconName, Ui};
+use cpui::{Rect, Ui};
 
-const STRIP_SPAN_SECS: f64 = 120.0;
+const SPAN_SECS: f64 = 120.0;
 
-struct TileSpec {
-    id: &'static str,
-    title: String,
-    extra: Option<String>,
+type Points = Vec<(f64, f64)>;
+/// A figure of a sample.
+type Of = fn(&MachineSample) -> Option<f64>;
+
+struct Tile {
+    title: &'static str,
+    /// What the thing is, in a few letters.
+    detail: String,
+    /// The top of the chart's scale.
+    scale: String,
     value: String,
-    unit: String,
-    sub: String,
-    primary: Vec<(f64, f64)>,
-    own: Option<Vec<(f64, f64)>>,
-    secondary: Option<Vec<(f64, f64)>>,
+    unit: &'static str,
+    note: String,
+    all: Points,
+    own: Option<Points>,
+    second: Option<Points>,
     top: f64,
-    clickable_mem: Option<DeviceMemKind>,
 }
 
-/// Renders the live system resource strip; clicking the VRAM or RAM tile opens `VramModal`.
-pub fn render_system_strip(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
+/// `marked` is the time pointed at in any chart of the page; returns the one pointed at here.
+pub fn render_system_strip(
+    ui: &mut Ui<'_>,
+    state: &AppState,
+    marked: Option<f64>,
+) -> Option<f64> {
+    let p = FlyxPalette::from_ui(ui);
     let lang = state.lang;
-    let samples = &state.history.system;
-    let latest = samples.back();
-    let has_device = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.device.as_ref())
-        .is_some();
+    let device = state.telemetry.as_ref().and_then(|tm| tm.device.as_ref());
+    let pcie = device.and_then(|d| Some(format!("gen {} x{}", d.pcie_gen?, d.pcie_width?)));
+    let samples: Vec<&MachineSample> = state.history.system.iter().collect();
+    let end = samples.last().map_or_else(now_unix_s, |s| s.t);
+    let tiles = tiles_of(&samples, device.is_some().then(|| pcie.unwrap_or_default()), lang);
 
-    let now_s = latest.map(|s| s.t).unwrap_or_else(now_unix_s);
-    let t_start = now_s - STRIP_SPAN_SECS;
-
-    let mut tiles: Vec<TileSpec> = Vec::with_capacity(6);
-
-    // 1. CPU
-    let cpu_pts: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.cpu.map(|v| (s.t, v)))
-        .collect();
-    let cpu_own: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.cpu_own.map(|v| (s.t, v)))
-        .collect();
-    let cpus = latest.map(|s| s.cpus).unwrap_or(1);
-    let cpu_val = latest.and_then(|s| s.cpu);
-    let own_cores = latest
-        .and_then(|s| s.cpu_own)
-        .map(|pct| (pct / 100.0) * cpus as f64);
-    tiles.push(TileSpec {
-        id: "cpu",
-        title: t(lang, "CPU").into_owned(),
-        extra: Some(format!("{cpus} cores")),
-        value: fmt_num(cpu_val, 0),
-        unit: "%".to_owned(),
-        sub: format!("FLYX {} / {} cores", fmt_num(own_cores, 1), cpus),
-        primary: cpu_pts,
-        own: Some(cpu_own),
-        secondary: None,
-        top: 100.0,
-        clickable_mem: None,
-    });
-
-    // 2. RAM (clickable -> VramModal(Ram))
-    let ram_pts: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.ram.map(|v| (s.t, v as f64)))
-        .collect();
-    let ram_own: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.ram_own.map(|v| (s.t, v as f64)))
-        .collect();
-    let ram_total = latest.and_then(|s| s.ram_total).unwrap_or(0);
-    let ram_used = latest.and_then(|s| s.ram).unwrap_or(0);
-    let ram_flyx = latest.and_then(|s| s.ram_own).unwrap_or(0);
-    let ram_pct = if ram_total > 0 {
-        Some((ram_used as f64 / ram_total as f64) * 100.0)
-    } else {
-        None
-    };
-    tiles.push(TileSpec {
-        id: "ram",
-        title: t(lang, "RAM").into_owned(),
-        extra: (ram_total > 0).then(|| format!("{} GiB", gib_of(ram_total))),
-        value: if ram_total > 0 {
-            gib_of(ram_used)
-        } else {
-            "-".to_owned()
-        },
-        unit: "GiB".to_owned(),
-        sub: format!(
-            "FLYX {} GiB · {}%",
-            gib_of(ram_flyx),
-            fmt_num(ram_pct, 0)
-        ),
-        primary: ram_pts,
-        own: Some(ram_own),
-        secondary: None,
-        top: (ram_total as f64).max(GIB),
-        clickable_mem: Some(DeviceMemKind::Ram),
-    });
-
-    // 3. Disk I/O
-    let disk_r_pts: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.disk_r.map(|v| (s.t, v)))
-        .collect();
-    let disk_w_pts: Vec<(f64, f64)> = samples
-        .iter()
-        .filter_map(|s| s.disk_w.map(|v| (s.t, v)))
-        .collect();
-    let dr = latest.and_then(|s| s.disk_r).unwrap_or(0.0);
-    let dw = latest.and_then(|s| s.disk_w).unwrap_or(0.0);
-    let (d_val, d_unit) = rate_bytes_s(latest.and_then(|s| match (s.disk_r, s.disk_w) {
-        (Some(r), Some(w)) => Some(r + w),
-        (Some(r), None) => Some(r),
-        (None, Some(w)) => Some(w),
-        _ => None,
-    }));
-    let (r_str, w_str, pair_u) = rate_pair_bytes_s(dr, dw);
-    let disk_peak = disk_r_pts
-        .iter()
-        .chain(disk_w_pts.iter())
-        .map(|(_, v)| *v)
-        .fold(0.0f64, f64::max);
-    tiles.push(TileSpec {
-        id: "disk",
-        title: t(lang, "Disk").into_owned(),
-        extra: None,
-        value: d_val,
-        unit: d_unit.to_owned(),
-        sub: format!("read {r_str} · write {w_str} {pair_u}"),
-        primary: disk_r_pts,
-        own: None,
-        secondary: Some(disk_w_pts),
-        top: nice_top(disk_peak * 1.08, 1e6),
-        clickable_mem: None,
-    });
-
-    if has_device {
-        // 4. PCIe
-        let h2d_pts: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.h2d.map(|v| (s.t, v)))
-            .collect();
-        let d2h_pts: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.d2h.map(|v| (s.t, v)))
-            .collect();
-        let h2d = latest.and_then(|s| s.h2d).unwrap_or(0.0);
-        let d2h = latest.and_then(|s| s.d2h).unwrap_or(0.0);
-        let (p_val, p_unit) = rate_bytes_s(latest.and_then(|s| match (s.h2d, s.d2h) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            _ => None,
-        }));
-        let (h_str, d_str, p_pair_u) = rate_pair_bytes_s(h2d, d2h);
-        let pcie_peak = h2d_pts
-            .iter()
-            .chain(d2h_pts.iter())
-            .map(|(_, v)| *v)
-            .fold(0.0f64, f64::max);
-        let dev = state.telemetry.as_ref().and_then(|tm| tm.device.as_ref());
-        let pcie_extra = dev.and_then(|d| match (d.pcie_gen, d.pcie_width) {
-            (Some(g), Some(w)) => Some(format!("gen {g} x{w}")),
-            _ => None,
-        });
-        tiles.push(TileSpec {
-            id: "pcie",
-            title: t(lang, "PCIe").into_owned(),
-            extra: pcie_extra,
-            value: p_val,
-            unit: p_unit.to_owned(),
-            sub: format!("H2D {h_str} · D2H {d_str} {p_pair_u}"),
-            primary: h2d_pts,
-            own: None,
-            secondary: Some(d2h_pts),
-            top: nice_top(pcie_peak * 1.08, 1e8),
-            clickable_mem: None,
-        });
-
-        // 5. GPU
-        let gpu_pts: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.gpu.map(|v| (s.t, v)))
-            .collect();
-        let temp = latest.and_then(|s| s.temp);
-        let pwr = latest.and_then(|s| s.power);
-        let pwr_lim = latest.and_then(|s| s.power_limit);
-        let gpu_sub = match (temp, pwr, pwr_lim) {
-            (Some(tc), Some(pw), Some(pl)) => {
-                format!("{} °C · {} / {} W", fmt_num(Some(tc), 0), fmt_num(Some(pw), 0), fmt_num(Some(pl), 0))
-            }
-            (Some(tc), Some(pw), None) => {
-                format!("{} °C · {} W", fmt_num(Some(tc), 0), fmt_num(Some(pw), 0))
-            }
-            (Some(tc), None, _) => format!("{} °C", fmt_num(Some(tc), 0)),
-            _ => "-".to_owned(),
-        };
-        tiles.push(TileSpec {
-            id: "gpu",
-            title: t(lang, "GPU").into_owned(),
-            extra: latest.and_then(|s| s.clock).map(|c| format!("{c} MHz")),
-            value: fmt_num(latest.and_then(|s| s.gpu), 0),
-            unit: "%".to_owned(),
-            sub: gpu_sub,
-            primary: gpu_pts,
-            own: None,
-            secondary: None,
-            top: 100.0,
-            clickable_mem: None,
-        });
-
-        // 6. VRAM (clickable -> VramModal(Vram))
-        let vram_pts: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.vram.map(|v| (s.t, v as f64)))
-            .collect();
-        let vram_own_pts: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.vram_own.map(|v| (s.t, v as f64)))
-            .collect();
-        let vram_total = latest.and_then(|s| s.vram_total).unwrap_or(0);
-        let vram_used = latest.and_then(|s| s.vram).unwrap_or(0);
-        let vram_own = latest.and_then(|s| s.vram_own).unwrap_or(0);
-        let vram_oth = vram_used.saturating_sub(vram_own);
-        tiles.push(TileSpec {
-            id: "vram",
-            title: t(lang, "VRAM").into_owned(),
-            extra: (vram_total > 0).then(|| format!("{} GiB", gib_of(vram_total))),
-            value: if vram_total > 0 {
-                gib_of(vram_used)
-            } else {
-                "-".to_owned()
-            },
-            unit: "GiB".to_owned(),
-            sub: format!("FLYX {} · others {}", gib_of(vram_own), gib_of(vram_oth)),
-            primary: vram_pts,
-            own: Some(vram_own_pts),
-            secondary: None,
-            top: (vram_total as f64).max(GIB),
-            clickable_mem: Some(DeviceMemKind::Vram),
-        });
-    }
-
-    let cols = if ui.available_width() <= 680.0 {
-        2
-    } else if tiles.len() <= 3 || ui.available_width() <= 1080.0 {
-        3
-    } else {
-        tiles.len() as u32
-    };
-
-    let pointer = ui.input().pointer;
-    let cur_hover = state.overview.system_hover_t;
-    let mut next_hover: Option<f64> = None;
-    let mut open_mem: Option<DeviceMemKind> = None;
-
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .rounded(8)
-        .border(1, palette.border)
-        .p(14)
-        .gap(10)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(12).items_center().children(|ui| {
-                        ui.text(t(lang, "System")).font_semibold();
-                        ui.text(t(lang, "Click VRAM or RAM to manage apps"))
-                            .text_sm()
-                            .muted();
-                    });
-                    ui.text(t(lang, "last 2 minutes")).text_sm().muted();
-                });
-
-            ui.grid_cols(cols).w_fill().gap(10).children(|ui| {
-                for tile in &tiles {
-                    ui.key(("systile", tile.id), |ui| {
-                        let mut chart_clicked = false;
-                        let (_, tile_resp) = ui
-                            .column()
-                            .w_fill()
-                            .p(10)
-                            .gap(4)
-                            .bg(palette.bg)
-                            .border(1, palette.border)
-                            .rounded(6)
-                            .when(tile.clickable_mem.is_some(), |c| {
-                                c.hover(|s| s.border(1, palette.accent))
-                            })
-                            .children_with_response(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .justify_between()
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.row().gap(4).items_center().children(|ui| {
-                                            ui.text(&tile.title).text_sm().font_semibold();
-                                            if tile.clickable_mem.is_some() {
-                                                ui.icon(IconName::ChevronRight)
-                                                    .size(12)
-                                                    .text_color(palette.muted);
-                                            }
-                                        });
-                                        if let Some(ref extra) = tile.extra {
-                                            ui.text(extra).text_sm().mono().muted();
-                                        }
-                                    });
-
-                                ui.row().gap(4).items_baseline().children(|ui| {
-                                    ui.text(&tile.value)
-                                        .text_size(20.0)
-                                        .mono()
-                                        .font_medium()
-                                        .tabular_nums(true);
-                                    ui.text(&tile.unit).text_sm().muted();
-                                });
-
-                                let chart_resp = render_system_tile_chart(
-                                    ui,
-                                    palette,
-                                    &tile.primary,
-                                    tile.own.as_deref(),
-                                    tile.secondary.as_deref(),
-                                    tile.top,
-                                    t_start,
-                                    now_s,
-                                    44.0,
-                                    cur_hover,
-                                );
-                                if chart_resp.clicked() {
-                                    chart_clicked = true;
-                                }
-                                if chart_resp.hovered()
-                                    && chart_resp.rect().w > 4.0
-                                    && let Some((px, _)) = pointer
-                                {
-                                    let rel = ((px - chart_resp.rect().x)
-                                        / chart_resp.rect().w)
-                                        .clamp(0.0, 1.0)
-                                        as f64;
-                                    let ht = t_start + rel * STRIP_SPAN_SECS;
-                                    next_hover = Some(ht);
-                                    if let Some((_, val)) = nearest_point(&tile.primary, ht, 3.0) {
-                                        let fmt_v = if tile.unit == "GiB" {
-                                            format!("{} GiB", gib_of(val.max(0.0) as u64))
-                                        } else if tile.unit.ends_with("/s") {
-                                            let (rv, ru) = rate_bytes_s(Some(val));
-                                            format!("{rv} {ru}")
-                                        } else {
-                                            format!("{} {}", fmt_num(Some(val), 0), tile.unit)
-                                        };
-                                        ui.tooltip(
-                                            &chart_resp,
-                                            format!("{}  {} {}", clock_hms(ht), tile.title, fmt_v),
-                                        );
-                                    }
-                                }
-
-                                ui.text(&tile.sub).text_sm().muted().truncate();
-                            });
-
-                        if (tile_resp.clicked() || chart_clicked)
-                            && let Some(kind) = tile.clickable_mem
-                        {
-                            open_mem = Some(kind);
-                        }
-                    });
-                }
+    let mut pointed = None;
+    panel(ui).children(|ui| clipped(ui, |ui| {
+        ui.column().w_fill().px(24).pt(18).pb(14).children(|ui| {
+            chart_head(ui, &t(lang, "System"), &t(lang, "last 2 minutes"), |ui| {
+                legend(ui, Swatch::Area, p.chart, &t(lang, "FLYX's part"));
+                legend(ui, Swatch::Line, p.chart, &t(lang, "whole machine"));
+                legend(ui, Swatch::Dashed, p.chart, &t(lang, "write · D2H"));
             });
         });
+        hairline(ui);
+        let columns = match ui.available_width() {
+            w if w < 460.0 => 2,
+            w if w < 860.0 => 3,
+            _ => tiles.len(),
+        };
+        // The ground shows between the cells, as the lines parting them.
+        ui.grid_cols(columns as u32).w_fill().gap(1).bg(p.border).items_stretch().children(|ui| {
+            for tile in &tiles {
+                ui.key(("system", tile.title), |ui| {
+                    pointed = render_tile(ui, p, lang, tile, end, marked).or(pointed);
+                });
+            }
+            for _ in 0..tiles.len().next_multiple_of(columns) - tiles.len() {
+                ui.column().w_fill().bg(p.surface).children(|_| {});
+            }
+        });
+    }));
+    pointed
+}
 
-    state.overview.system_hover_t = next_hover;
-    if let Some(kind) = open_mem {
-        state.open_vram_modal(kind, 0);
-    }
+fn render_tile(
+    ui: &mut Ui<'_>,
+    p: FlyxPalette,
+    lang: Lang,
+    tile: &Tile,
+    end: f64,
+    marked: Option<f64>,
+) -> Option<f64> {
+    let start = end - SPAN_SECS;
+    let mut pointed = None;
+    ui.column().w_fill().bg(p.surface).pt(12).pb(12).gap(6).children(|ui| {
+        ui.row().w_fill().px(14).gap(4).items_baseline().children(|ui| {
+            ui.text(t(lang, tile.title)).text_size(13).font_medium().layout_priority(1.0);
+            ui.text(&tile.detail).text_size(10.5).text_color(p.faint).truncate();
+            ui.spacer();
+            let scale = ui.text(&tile.scale).text_size(11).text_color(p.faint).tabular_nums(true);
+            scale.layout_priority(1.0);
+        });
+        ui.row().w_fill().pl(14).gap(6).items_start().children(|ui| {
+            ui.row().w(80).pt(12).gap(3).items_baseline().children(|ui| {
+                ui.text(&tile.value).text_size(22).font_semibold().tabular_nums(true);
+                ui.text(tile.unit).text_size(11.5).muted();
+            });
+            let chart = TileChart {
+                all: &tile.all,
+                own: tile.own.as_deref(),
+                second: tile.second.as_deref(),
+                top: tile.top,
+            };
+            let drawn = render_tile_chart(ui, p, &chart, (start, end), 64.0, marked);
+            let rect = drawn.rect();
+            let Some((x, _)) = ui.input().pointer.filter(|_| drawn.hovered() && rect.w > 4.0)
+            else {
+                return;
+            };
+            let at = start + f64::from(((x - rect.x) / rect.w).clamp(0.0, 1.0)) * SPAN_SECS;
+            pointed = Some(at);
+            if let Some((_, value)) = nearest_point(&tile.all, at, 3.0) {
+                let (value, unit) = match tile.unit {
+                    "GiB" => (gib_of(value.max(0.0) as u64), "GiB"),
+                    "%" => (fmt_num(Some(value), 0), "%"),
+                    _ => rate_bytes_s(Some(value)),
+                };
+                ui.tooltip(&drawn, format!("{}  {value} {unit}", clock_hms(at)));
+            }
+        });
+        ui.row().w_fill().px(14).gap(6).items_center().children(|ui| {
+            if tile.own.is_some() {
+                ui.canvas(7.0, 7.0).pointer_events_none().paint(move |painter| {
+                    let square = Rect::new(0.0, 0.0, 7.0, 7.0);
+                    painter.rounded(square, 2.0, p.chart.alpha(0.55));
+                });
+            }
+            ui.text(&tile.note).text_size(11.5).muted().tabular_nums(true).truncate();
+        });
+    });
+    pointed
+}
+
+/// The tiles for `samples`; `pcie` is the bus of the graphics card, if there is one.
+fn tiles_of(samples: &[&MachineSample], pcie: Option<String>, lang: Lang) -> Vec<Tile> {
+    let points = |of: Of| -> Points {
+        samples.iter().filter_map(|s| Some((s.t, of(s)?))).collect()
+    };
+    let last = |of: Of| samples.last().and_then(|s| of(s));
+
+    let share = |title, note, all, own| Tile {
+        title,
+        detail: String::new(),
+        scale: "100%".to_owned(),
+        value: fmt_num(last(all), 0),
+        unit: "%",
+        note,
+        all: points(all),
+        own,
+        second: None,
+        top: 100.0,
+    };
+    let memory = |title, note, [used, ours, total]: [Of; 3]| {
+        let bytes = |of| last(of).map(|v| v.max(0.0) as u64);
+        let (all, own, size) = (bytes(used), bytes(ours), bytes(total).filter(|&v| v > 0));
+        let said = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), gib_of);
+        Tile {
+            title,
+            detail: String::new(),
+            scale: size.map_or_else(String::new, |size| format!("{} GiB", gib_of(size))),
+            value: said(all),
+            unit: "GiB",
+            note: match note {
+                MemoryNote::Share => {
+                    let share = all.zip(size).map(|(all, size)| all as f64 / size as f64 * 100.0);
+                    format!("FLYX {} GiB · {}%", said(own), fmt_num(share, 0))
+                }
+                MemoryNote::Others => {
+                    let others = all.zip(own).map(|(all, own)| all.saturating_sub(own));
+                    format!("FLYX {} · {} {}", said(own), t(lang, "others"), said(others))
+                }
+            },
+            all: points(used),
+            own: Some(points(ours)),
+            second: None,
+            top: size.map_or(GIB, |size| size as f64),
+        }
+    };
+    let rates = |title, detail, least: f64, [of, second]: [(Of, &str); 2]| {
+        let (all, other) = (points(of.0), points(second.0));
+        let peak = all.iter().chain(&other).map(|&(_, v)| v).fold(0.0, f64::max);
+        let top = nice_top(peak * 1.08, least);
+        let (now, now_second) = (last(of.0), last(second.0));
+        let both = now.or(now_second).map(|_| now.unwrap_or(0.0) + now_second.unwrap_or(0.0));
+        let (value, unit) = rate_bytes_s(both);
+        let (a, b, pair) = rate_pair_bytes_s(now.unwrap_or(0.0), now_second.unwrap_or(0.0));
+        let (scaled, scale_unit) = if top >= 1e9 { (top / 1e9, "GB/s") } else { (top / 1e6, "MB/s") };
+        Tile {
+            title,
+            detail,
+            scale: format!("{scaled} {scale_unit}"),
+            value,
+            unit,
+            note: format!("{} {a} · {} {b} {pair}", of.1, second.1),
+            all,
+            own: None,
+            second: Some(other),
+            top,
+        }
+    };
+
+    let cores = samples.last().map_or(1, |s| s.cpus);
+    let own_cores = last(|s| s.cpu_own).map(|pct| pct / 100.0 * f64::from(cores));
+    let own_cores = fmt_num(own_cores, 1);
+    let cores = t(lang, &format!("{cores} cores")).into_owned();
+    let (read, write) = (t(lang, "read"), t(lang, "write"));
+    let mut tiles = vec![
+        share("CPU", format!("FLYX {own_cores} / {cores}"), |s| s.cpu, Some(points(|s| s.cpu_own))),
+        memory(
+            "RAM",
+            MemoryNote::Share,
+            [
+                |s| s.ram.map(|v| v as f64),
+                |s| s.ram_own.map(|v| v as f64),
+                |s| s.ram_total.map(|v| v as f64),
+            ],
+        ),
+        rates("Disk", String::new(), 1e6, [(|s| s.disk_r, &*read), (|s| s.disk_w, &*write)]),
+    ];
+    let Some(bus) = pcie else {
+        return tiles;
+    };
+    let figures = [
+        last(|s| s.temp).map(|v| format!("{v:.0} °C")),
+        last(|s| s.power).map(|v| match last(|s| s.power_limit) {
+            Some(limit) => format!("{v:.0} / {limit:.0} W"),
+            None => format!("{v:.0} W"),
+        }),
+    ];
+    let figures = figures.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    tiles.extend([
+        rates("PCIe", bus, 1e8, [(|s| s.h2d, "H2D"), (|s| s.d2h, "D2H")]),
+        share("GPU", figures, |s| s.gpu, None),
+        memory(
+            "VRAM",
+            MemoryNote::Others,
+            [
+                |s| s.vram.map(|v| v as f64),
+                |s| s.vram_own.map(|v| v as f64),
+                |s| s.vram_total.map(|v| v as f64),
+            ],
+        ),
+    ]);
+    tiles
+}
+
+/// What is said of a memory next to flyx's part of it.
+enum MemoryNote {
+    Share,
+    Others,
 }

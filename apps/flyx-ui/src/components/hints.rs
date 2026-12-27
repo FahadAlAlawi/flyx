@@ -1,36 +1,26 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Priority-ordered dismissible first-visit and diagnostic hint banners.
+//! The hint over the pages: what the server's state asks of the user next, one at a time.
 
 use crate::api::types::{DeviceMemKind, LoadStateKind};
 use crate::api::worker::WorkerCommand;
+use crate::components::kit::{self, Tone};
 use crate::format::{fmt_u64, is_vram_error, parse_vram_needed_bytes};
 use crate::i18n::{t, t_err};
 use crate::state::{AppState, Tab};
-use crate::theme::FlyxPalette;
 use cpui::{IconName, Ui};
-
-#[derive(Clone, Copy)]
-enum HintTone {
-    Ok,
-    Info,
-    Warn,
-    Bad,
-}
 
 enum HintAction {
     ManageMem(DeviceMemKind, u64),
     OpenModelCurrent,
     OpenModelLibrary,
-    OpenChat,
     ReloadRemembered,
     OpenLogs,
-    OpenIntegration,
 }
 
 struct ActiveHint {
     key: String,
-    tone: HintTone,
+    tone: Tone,
     closable: bool,
     title: String,
     body: String,
@@ -38,16 +28,14 @@ struct ActiveHint {
     secondary: Option<(String, HintAction)>,
 }
 
-/// True when a model is served and the user has not yet visited `Integration`
-/// or dismissed the `"connect"` hint (matches `hints.js::pendingConnect`).
+/// True when a model is served and the user has not yet visited `Integration`: Overview then
+/// offers it.
 pub fn pending_connect(state: &AppState) -> bool {
     let served = state
         .telemetry
         .as_ref()
         .is_some_and(|tm| tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty()));
-    served
-        && !state.visited_hints.contains(Tab::Integration.id())
-        && !state.hints_closed.contains("connect")
+    served && !state.visited_hints.contains(Tab::Integration.id())
 }
 
 /// Renders at most one active hint banner at the top of the current page.
@@ -59,53 +47,17 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
         return;
     };
 
-    let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
-    let (bg, border, accent_text, icon) = match hint.tone {
-        HintTone::Ok => (
-            palette.ok_bg(),
-            palette.hint_ok_border(),
-            palette.ok,
-            IconName::Sparkle,
-        ),
-        HintTone::Info => (
-            palette.info_bg(),
-            palette.info.alpha(0.28),
-            palette.info,
-            IconName::Info,
-        ),
-        HintTone::Warn => (
-            palette.hint_warn_bg(),
-            palette.warn_line,
-            palette.warn,
-            IconName::Warning,
-        ),
-        HintTone::Bad => (
-            palette.hint_bad_bg(),
-            palette.hint_bad_border(),
-            palette.bad,
-            IconName::Alert,
-        ),
-    };
-
     let mut run_action: Option<HintAction> = None;
     let mut dismiss = false;
 
-    ui.row()
-        .w_fill()
-        .px(14)
-        .py(10)
-        .gap(12)
-        .bg(bg)
-        .border(1, border)
-        .rounded(8)
-        .items_center()
-        .children(|ui| {
-            ui.icon(icon).size(18).text_color(accent_text);
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.text(&hint.title).font_semibold().w_fill();
+    kit::panel(ui).children(|ui| {
+        ui.row().w_fill().pl(16).pr(12).py(12).gap(14).items_center().children(|ui| {
+            kit::icon_tile(ui, 32.0, IconName::Warning, hint.tone);
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(&hint.title).font_medium().w_fill();
                 if !hint.body.is_empty() {
-                    ui.text(&hint.body).text_sm().muted().w_fill();
+                    ui.text(&hint.body).text_size(13).muted().w_fill();
                 }
             });
             ui.row().gap(6).items_center().children(|ui| {
@@ -121,18 +73,19 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
                 }
                 if hint.closable
                     && ui
-                        .button(t(lang, "Dismiss"))
+                        .button(t(lang, "Close"))
                         .ghost()
                         .small()
                         .icon(IconName::Close)
                         .icon_only()
-                        .tooltip(t(lang, "Dismiss"))
+                        .tooltip(t(lang, "Close"))
                         .clicked()
                 {
                     dismiss = true;
                 }
             });
         });
+    });
 
     if dismiss {
         state.dismiss_hint(hint.key);
@@ -160,20 +113,20 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
             let vram = is_vram_error(Some(err));
             let need = parse_vram_needed_bytes(Some(err));
             let tone = if load.fallback.is_some() {
-                HintTone::Warn
+                Tone::Warn
             } else {
-                HintTone::Bad
+                Tone::Bad
             };
-            let title = if let Some(ref fb) = load.fallback {
-                format!("{} (reverted to {fb})", t(lang, "Model load failed"))
-            } else {
-                t(lang, "Model load failed").into_owned()
+            let name = load.target.as_deref().unwrap_or("the model");
+            let title = match &load.fallback {
+                Some(fb) => format!("Failed to load {name}; reverted to {fb}"),
+                None => format!("Failed to load {name}"),
             };
             return Some(ActiveHint {
                 key,
                 tone,
                 closable: true,
-                title,
+                title: t(lang, &title).into_owned(),
                 body: t_err(lang, err),
                 primary: Some((
                     if vram {
@@ -197,38 +150,34 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
 
     // 2. No model loaded (non-closable)
     if !served && !busy && !matches!(tab, Tab::Model | Tab::Overview) {
-        if let Some(rem) = &load.remembered {
-            return Some(ActiveHint {
-                key: "no-model".to_owned(),
-                tone: HintTone::Warn,
-                closable: false,
-                title: t(lang, "No model loaded").into_owned(),
-                body: format!(
-                    "{} {}",
-                    t(lang, "Requests will fail until a model is loaded. Last served:"),
-                    rem.model
+        let browse = (
+            t(lang, "Browse models").into_owned(),
+            HintAction::OpenModelLibrary,
+        );
+        let (body, primary, secondary) = match &load.remembered {
+            Some(last) => (
+                format!(
+                    "Requests will fail until a model is loaded. Reload {} or choose another model.",
+                    last.model
                 ),
-                primary: Some((
-                    t(lang, "Reload").into_owned(),
-                    HintAction::ReloadRemembered,
-                )),
-                secondary: Some((
-                    t(lang, "Browse models").into_owned(),
-                    HintAction::OpenModelLibrary,
-                )),
-            });
-        }
+                (t(lang, "Reload").into_owned(), HintAction::ReloadRemembered),
+                Some(browse),
+            ),
+            None => (
+                "Requests will fail until a model is loaded. Choose one from Hugging Face or a local GGUF file."
+                    .to_owned(),
+                browse,
+                None,
+            ),
+        };
         return Some(ActiveHint {
             key: "no-model".to_owned(),
-            tone: HintTone::Warn,
+            tone: Tone::Warn,
             closable: false,
             title: t(lang, "No model loaded").into_owned(),
-            body: t(lang, "Choose a model in the Model library to start serving.").into_owned(),
-            primary: Some((
-                t(lang, "Browse models").into_owned(),
-                HintAction::OpenModelLibrary,
-            )),
-            secondary: None,
+            body: t(lang, &body).into_owned(),
+            primary: Some(primary),
+            secondary,
         });
     }
 
@@ -242,41 +191,71 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
         let ctx = model.context.unwrap_or(0);
         let key = format!("short:{mid}:{ctx}");
         if !state.hints_closed.contains(&key) {
-            let (btn_label, action) = if cl.by == "host" {
-                (
-                    t(lang, "Manage RAM").into_owned(),
-                    HintAction::ManageMem(DeviceMemKind::Ram, cl.need_more.unwrap_or(0)),
-                )
-            } else if cl.closable {
-                (
-                    t(lang, "Manage VRAM").into_owned(),
-                    HintAction::ManageMem(DeviceMemKind::Vram, cl.need_more.unwrap_or(0)),
-                )
-            } else {
+            let gb = |bytes: u64| bytes as f64 / 1e9;
+            let need = cl.need_more.unwrap_or(0);
+            let details = || {
                 (
                     t(lang, "View details").into_owned(),
                     HintAction::OpenModelCurrent,
                 )
             };
+            let (fix, memory, primary) = if cl.by == "host" {
+                (
+                    "Free system memory or raise the host KV cache limit, then reload the model."
+                        .to_owned(),
+                    "RAM",
+                    Some((
+                        t(lang, "Manage RAM").into_owned(),
+                        HintAction::ManageMem(DeviceMemKind::Ram, need),
+                    )),
+                )
+            } else if cl.closable {
+                (
+                    format!(
+                        "Other processes are using {:.1} GB of GPU memory. Close them and reload the model.",
+                        gb(cl.others.unwrap_or(0))
+                    ),
+                    "VRAM",
+                    Some((
+                        t(lang, "Manage VRAM").into_owned(),
+                        HintAction::ManageMem(DeviceMemKind::Vram, need),
+                    )),
+                )
+            } else {
+                (
+                    "Disable speculative decoding or use a smaller quantization to free GPU memory."
+                        .to_owned(),
+                    "VRAM",
+                    None,
+                )
+            };
+            let mut said = vec![
+                "Coding agents may run out of context in long sessions.".to_owned(),
+                fix,
+            ];
+            if need > 0 {
+                said.push(format!("Needs {:.2} GB more {memory} for max context.", gb(need)));
+            }
+            let (primary, secondary) = match primary {
+                Some(primary) => (primary, Some(details())),
+                None => (details(), None),
+            };
             return Some(ActiveHint {
                 key,
-                tone: HintTone::Warn,
+                tone: Tone::Warn,
                 closable: true,
-                title: format!(
-                    "Context limited to {} tokens (model supports {})",
-                    fmt_u64(ctx as u64),
-                    fmt_u64(cl.wanted as u64)
-                ),
-                body: t(
+                title: t(
                     lang,
-                    "Free memory or adjust KV cache settings for a longer context window.",
+                    &format!(
+                        "Context limited to {} tokens (model supports {})",
+                        fmt_u64(ctx as u64),
+                        fmt_u64(cl.wanted as u64)
+                    ),
                 )
                 .into_owned(),
-                primary: Some((btn_label, action)),
-                secondary: Some((
-                    t(lang, "View details").into_owned(),
-                    HintAction::OpenModelCurrent,
-                )),
+                body: said.iter().map(|s| t(lang, s)).collect::<Vec<_>>().join(" "),
+                primary: Some(primary),
+                secondary,
             });
         }
     }
@@ -294,15 +273,15 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
         if !state.hints_closed.contains(&key) {
             let detail = degraded
                 .iter()
-                .map(|d| d.detail.as_str())
+                .map(|d| t(lang, &d.detail))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
-                .join(" · ");
+                .join(" ");
             return Some(ActiveHint {
                 key,
-                tone: HintTone::Warn,
+                tone: Tone::Warn,
                 closable: true,
-                title: t(lang, "Adjusted to fit available VRAM").into_owned(),
+                title: t(lang, "Loaded with VRAM adjustments").into_owned(),
                 body: detail,
                 primary: Some((
                     t(lang, "Manage VRAM").into_owned(),
@@ -316,67 +295,6 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
         }
     }
 
-    // 5. Connect coding agent / client CTA
-    if pending_connect(state) && !matches!(tab, Tab::Integration | Tab::Overview) {
-        return Some(ActiveHint {
-            key: "connect".to_owned(),
-            tone: HintTone::Ok,
-            closable: true,
-            title: t(lang, "Connect a client or coding agent").into_owned(),
-            body: t(
-                lang,
-                "Launch Claude Code, Codex CLI, OpenCode, or copy SDK snippets for this server.",
-            )
-            .into_owned(),
-            primary: Some((
-                format!("{} →", t(lang, "Set up a client")),
-                HintAction::OpenIntegration,
-            )),
-            secondary: None,
-        });
-    }
-
-    // 6. First-visit page intro banners (only when no higher-priority diagnostic hint is active)
-    if tab == Tab::Overview && !state.hints_closed.contains("overview") {
-        let cta = if served {
-            Some((t(lang, "Open Chat").into_owned(), HintAction::OpenChat))
-        } else {
-            Some((
-                t(lang, "Browse models").into_owned(),
-                HintAction::OpenModelLibrary,
-            ))
-        };
-        return Some(ActiveHint {
-            key: "overview".to_owned(),
-            tone: HintTone::Ok,
-            closable: true,
-            title: t(lang, "Live server overview").into_owned(),
-            body: t(
-                lang,
-                "Track live decoding speed, speculative acceptance, GPU/CPU hardware, active sessions, and recent requests. Click VRAM or RAM to inspect apps, or click any request row to open its details.",
-            )
-            .into_owned(),
-            primary: cta,
-            secondary: None,
-        });
-    }
-
-    if tab == Tab::Model && !state.hints_closed.contains("model") {
-        return Some(ActiveHint {
-            key: "model".to_owned(),
-            tone: HintTone::Info,
-            closable: true,
-            title: t(lang, "Model management & local library").into_owned(),
-            body: t(
-                lang,
-                "Monitor the active model at top, tune context/KV/speculative/vision/LoRA load options with a live CLI preview, and browse local folders, Hugging Face, or LoRA adapters below.",
-            )
-            .into_owned(),
-            primary: None,
-            secondary: None,
-        });
-    }
-
     None
 }
 
@@ -385,9 +303,7 @@ fn execute_action(state: &mut AppState, action: HintAction) {
         HintAction::ManageMem(kind, need) => state.open_vram_modal(kind, need),
         HintAction::OpenModelCurrent => state.open_model_current(),
         HintAction::OpenModelLibrary => state.open_model_library(),
-        HintAction::OpenChat => state.switch_tab(Tab::Chat),
         HintAction::OpenLogs => state.switch_tab(Tab::Logs),
-        HintAction::OpenIntegration => state.switch_tab(Tab::Integration),
         HintAction::ReloadRemembered => {
             if let Some(want) = state
                 .telemetry

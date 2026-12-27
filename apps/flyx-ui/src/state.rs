@@ -9,8 +9,9 @@ use crate::api::worker::{
     ActiveTab, BackendWorker, ConnectionConfig, ConnectionNotice, RequestLogPollState, RequestSeq,
     TelemetryPollDelta, UiEvent, WorkerCommand,
 };
+use crate::components::closing::Closing;
 use crate::format::{is_vram_error, parse_vram_needed_bytes};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, t};
 use crate::storage::{
     ChatParams, ModelsTab, SavedChat, SavedMessage, UiStore, load_store, prune_chats, save_store,
 };
@@ -143,13 +144,6 @@ pub enum ConfirmAction {
 // ============================================================================
 // Modular Per-Page State Structs (isolated for Wave 3 parallel page builders)
 // ============================================================================
-
-#[derive(Debug, Default)]
-pub struct OverviewState {
-    pub system_hover_t: Option<f64>,
-    pub throughput_hover_t: Option<f64>,
-    pub spec_hover_t: Option<f64>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelView {
@@ -338,14 +332,13 @@ pub struct ChatPageState {
     pub active_stream_id: u64,
     pub next_stream_id: u64,
     pub params: ChatParams,
-    pub params_open: bool,
-    pub history_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestReaderTab {
     #[default]
     Conversation,
+    Details,
     RequestJson,
     ResponseJson,
 }
@@ -365,8 +358,9 @@ pub struct RequestsPageState {
 pub enum LogLevelFilter {
     #[default]
     All,
-    Error,
+    Info,
     Warn,
+    Error,
 }
 
 #[derive(Debug)]
@@ -379,7 +373,6 @@ pub struct LogsPageState {
     pub level_filter: LogLevelFilter,
     pub search: String,
     pub paused: bool,
-    pub stick_to_end: bool,
 }
 
 impl Default for LogsPageState {
@@ -393,7 +386,6 @@ impl Default for LogsPageState {
             level_filter: LogLevelFilter::All,
             search: String::new(),
             paused: false,
-            stick_to_end: true,
         }
     }
 }
@@ -464,28 +456,62 @@ impl AgentKind {
     }
 }
 
+/// Clients with settings of their own among the agents without a guide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SnippetKind {
+pub enum OtherClient {
+    #[default]
+    Any,
+    Cursor,
+    Cline,
+    Continue,
+}
+
+/// The language of the API examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExampleLanguage {
     #[cfg_attr(windows, default)]
     PowerShell,
     #[cfg_attr(not(windows), default)]
     Curl,
     Python,
-    Anthropic,
-    Stream,
+    JavaScript,
+}
+
+/// The call the API examples make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExampleCall {
+    #[default]
+    Chat,
+    ChatStream,
+    Responses,
+    Messages,
+}
+
+/// The part of the API reference shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferencePart {
+    #[default]
+    Endpoints,
+    Fields,
+    Sampling,
+    Sessions,
+    Flags,
+    Telemetry,
 }
 
 #[derive(Debug)]
 pub struct IntegrationPageState {
     pub selected_agent: AgentKind,
+    pub other_client: OtherClient,
     pub claude_permission: Option<ClaudePermissionMode>,
     pub shell: ShellKind,
-    pub snippet_tab: SnippetKind,
+    pub example_language: ExampleLanguage,
+    pub example_call: ExampleCall,
+    pub reference: ReferencePart,
     pub launch_dialog_open: bool,
     pub launch_dir: String,
     pub picking_dir: bool,
     pub launching: bool,
-    pub launch_status: Option<String>,
     pub launch_error: Option<String>,
 }
 
@@ -493,14 +519,16 @@ impl Default for IntegrationPageState {
     fn default() -> Self {
         Self {
             selected_agent: AgentKind::Claude,
+            other_client: OtherClient::default(),
             claude_permission: Some(ClaudePermissionMode::BypassPermissions),
             shell: ShellKind::default(),
-            snippet_tab: SnippetKind::default(),
+            example_language: ExampleLanguage::default(),
+            example_call: ExampleCall::default(),
+            reference: ReferencePart::default(),
             launch_dialog_open: false,
             launch_dir: String::new(),
             picking_dir: false,
             launching: false,
-            launch_status: None,
             launch_error: None,
         }
     }
@@ -542,8 +570,8 @@ pub struct AppState {
     pub offline: bool,
     pub auth_required: bool,
     pub notice: Option<ConnectionNotice>,
-    pub status_banner: Option<String>,
-
+    /// The notice was read and closed; the next one shows again.
+    pub notice_closed: bool,
     // VRAM / RAM process inspector modal
     pub vram_modal_kind: Option<DeviceMemKind>,
     pub vram_apps: Option<DeviceProcessesSnapshot>,
@@ -557,6 +585,8 @@ pub struct AppState {
 
     // Global confirmation modal
     pub confirm_action: Option<ConfirmAction>,
+    pub closing: Option<Closing>,
+    pub close_remember: bool,
 
     // Persisted viewer data
     pub visited_hints: BTreeSet<String>,
@@ -577,7 +607,8 @@ pub struct AppState {
     pub first_telemetry_handled: bool,
 
     // Modular per-page states
-    pub overview: OverviewState,
+    /// The time pointed at in a chart of the overview.
+    pub overview_mark: Option<f64>,
     pub model: ModelPageState,
     pub chat: ChatPageState,
     pub requests: RequestsPageState,
@@ -655,7 +686,7 @@ impl AppState {
             offline: false,
             auth_required: false,
             notice: None,
-            status_banner: None,
+            notice_closed: false,
             vram_modal_kind: None,
             vram_apps: None,
             vram_loading: false,
@@ -666,6 +697,8 @@ impl AppState {
             vram_row_status: BTreeMap::new(),
             vram_seq: 0,
             confirm_action: None,
+            closing: None,
+            close_remember: false,
             visited_hints,
             hints_closed: store.hints_closed.clone(),
             folders: store.folders.clone(),
@@ -678,7 +711,7 @@ impl AppState {
             worker: None,
             next_seq: 1,
             first_telemetry_handled: false,
-            overview: OverviewState::default(),
+            overview_mark: None,
             model,
             chat,
             requests: RequestsPageState::default(),
@@ -869,6 +902,7 @@ impl AppState {
                 UiEvent::Telemetry { snapshot, derived } => {
                     self.offline = false;
                     self.auth_required = false;
+                    self.server_spawn_status = None;
                     self.history.push(&snapshot, &derived);
                     self.last_poll_delta = derived;
 
@@ -890,7 +924,9 @@ impl AppState {
                         }
                         if !self.model.initial_view_decided {
                             self.model.initial_view_decided = true;
-                            if no_model && !busy && snapshot.load.error.is_none() {
+                            // A model to load again is offered on the Current view.
+                            let load = &snapshot.load;
+                            if no_model && !busy && load.error.is_none() && load.remembered.is_none() {
                                 self.model.view = ModelView::Library;
                             }
                         }
@@ -920,6 +956,7 @@ impl AppState {
                         }
                     }
                     self.notice = notice;
+                    self.notice_closed = false;
                 }
 
                 UiEvent::RequestsUpdated(poll_state) => {
@@ -1229,10 +1266,7 @@ impl AppState {
                                     self.persist_store();
                                 }
                                 self.integration.launch_dialog_open = false;
-                                self.integration.launch_status =
-                                    Some("Started in a new PowerShell window.".to_owned());
-                                ui.toast("Agent launched")
-                                    .description("Started in a new PowerShell window.")
+                                ui.toast(t(self.lang, "Started in a new PowerShell window."))
                                     .success();
                             }
                         }

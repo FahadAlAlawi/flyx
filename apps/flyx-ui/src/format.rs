@@ -126,30 +126,27 @@ pub fn fmt_vram(bytes: u64) -> String {
     }
 }
 
-/// Transfer rate `(value, unit)` in `MB/s` or `GB/s` (`system_strip.js:23-29`).
+/// Transfer rate `(value, unit)` in `MB/s` or `GB/s`.
 pub fn rate_bytes_s(bytes_per_s: Option<f64>) -> (String, &'static str) {
-    let Some(bps) = bytes_per_s.filter(|v| v.is_finite() && *v >= 0.0) else {
-        return ("-".to_owned(), "MB/s");
-    };
-    if bps >= 1e9 {
-        (fmt_num(Some(bps / 1e9), 2), "GB/s")
-    } else if bps >= 1e8 {
-        (fmt_num(Some(bps / 1e6), 0), "MB/s")
-    } else {
-        (fmt_num(Some(bps / 1e6), 1), "MB/s")
+    match bytes_per_s.filter(|v| v.is_finite() && *v >= 0.0) {
+        None => ("-".to_owned(), "MB/s"),
+        Some(v) if v >= 1e9 => (short_rate(v / 1e9), "GB/s"),
+        Some(v) => (short_rate(v / 1e6), "MB/s"),
     }
 }
 
-/// Pair of transfer rates sharing a common unit (`system_strip.js`).
+/// Two rates in the larger one's unit.
 pub fn rate_pair_bytes_s(a: f64, b: f64) -> (String, String, &'static str) {
-    let peak = a.max(b);
-    if peak >= 1e9 {
-        (fmt_num(Some(a / 1e9), 2), fmt_num(Some(b / 1e9), 2), "GB/s")
-    } else if peak >= 1e8 {
-        (fmt_num(Some(a / 1e6), 0), fmt_num(Some(b / 1e6), 0), "MB/s")
+    if a.max(b) >= 1e9 {
+        (fmt_num(Some(a / 1e9), 1), fmt_num(Some(b / 1e9), 1), "GB/s")
     } else {
-        (fmt_num(Some(a / 1e6), 1), fmt_num(Some(b / 1e6), 1), "MB/s")
+        (short_rate(a / 1e6), short_rate(b / 1e6), "MB/s")
     }
+}
+
+/// With a decimal only below 10.
+fn short_rate(v: f64) -> String {
+    fmt_num(Some(v), if v < 9.95 { 1 } else { 0 })
 }
 
 /// Token count: `< 10_000` => grouped integer, `10_000..100_000` => `"X.Yk"`, `>= 100_000` => `"Xk"`.
@@ -538,6 +535,11 @@ fn parse_leading_f64_before(rest: &str, suffix: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// A JSON string literal: also one of TOML, YAML, Python and JavaScript.
+pub fn json_quote(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
 /// POSIX single-quote escaping (`format.js:45`).
 pub fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -714,6 +716,11 @@ mod tests {
             1_250_000_000
         );
         assert_eq!(clock_hms(f64::MAX), "-");
+
+        assert_eq!(rate_bytes_s(Some(8.72e6)), ("8.7".to_owned(), "MB/s"));
+        assert_eq!(rate_bytes_s(Some(41.2e9)), ("41".to_owned(), "GB/s"));
+        assert_eq!(rate_pair_bytes_s(35.1e9, 5.9e9), ("35.1".to_owned(), "5.9".to_owned(), "GB/s"));
+        assert_eq!(rate_pair_bytes_s(50e6, 0.3e6), ("50".to_owned(), "0.3".to_owned(), "MB/s"));
 
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
         assert_eq!(ps_quote("a'b\u{2019}c"), "'a''b\u{2019}\u{2019}c'");

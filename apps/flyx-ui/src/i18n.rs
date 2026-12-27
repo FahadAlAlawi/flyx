@@ -651,15 +651,51 @@ fn pikevm_match(prog_start: u16, prog_len: u16, input: &str) -> Option<Saves> {
 mod tests {
     use super::*;
 
+    /// The keys in the `dict` of a language's file, read apart from build.rs's parser: string
+    /// literals with a colon behind them.
+    fn dict_keys_in(js: &str) -> usize {
+        let dict = js.split_once("\n  dict: {").unwrap().1;
+        let dict = dict.split_once("\n  },").unwrap().0;
+        let mut keys = 0;
+        for line in dict.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let mut rest = line;
+            while let Some((_, open)) = rest.split_once('"') {
+                let mut escaped = false;
+                let end = open
+                    .find(|c| {
+                        let closes = c == '"' && !escaped;
+                        escaped = c == '\\' && !escaped;
+                        closes
+                    })
+                    .expect("an unclosed string");
+                rest = &open[end + 1..];
+                keys += usize::from(rest.starts_with(':'));
+            }
+        }
+        keys
+    }
+
     #[test]
-    fn table_counts_match_js_sources() {
-        assert_eq!(DICT_KEYS.len(), 743);
-        assert_eq!(HTML_KEYS.len(), 108);
-        assert_eq!(PARAS_KEYS.len(), 6);
-        assert_eq!(RULE_MATCHERS.len(), 132);
-        assert_eq!(RULE_ACTIONS.len(), 132);
-        assert_eq!(GENERATED_FN_RULES, 31);
+    fn every_dictionary_line_is_read_once() {
+        let sources = [
+            include_str!("../i18n/zh.js"),
+            include_str!("../i18n/es.js"),
+            include_str!("../i18n/fr.js"),
+            include_str!("../i18n/de.js"),
+            include_str!("../i18n/ja.js"),
+            include_str!("../i18n/ko.js"),
+        ];
+        for (js, lang) in sources.into_iter().zip(Lang::ALL.iter().skip(1)) {
+            assert_eq!(DICT_KEYS.len(), dict_keys_in(js), "{lang:?}: a key twice, or one not read");
+        }
+    }
+
+    #[test]
+    fn every_language_has_every_key() {
+        assert_eq!(RULE_MATCHERS.len(), RULE_ACTIONS.len());
         const {
+            assert!(!DICT_KEYS.is_empty() && !HTML_KEYS.is_empty() && !PARAS_KEYS.is_empty());
+            assert!(GENERATED_FN_RULES > 0);
             assert!(GENERATED_POOL_BYTES > 0);
             assert!(GENERATED_UNIQUE_STRINGS > 0);
             assert!(GENERATED_NFA_INSTS > 0);
@@ -687,14 +723,15 @@ mod tests {
                 .filter(|row| !matches!(row[lang_idx], RuleAction::None))
                 .count();
 
-            assert_eq!(dict_count, 743, "dict count mismatch for {:?}", lang);
-            assert_eq!(html_count, 108, "html count mismatch for {:?}", lang);
-            assert_eq!(paras_count, 6, "paras count mismatch for {:?}", lang);
-            let expected_rules = if lang == Lang::Zh { 131 } else { 132 };
-            assert_eq!(rules_count, expected_rules, "rules count mismatch for {:?}", lang);
+            assert_eq!(dict_count, DICT_KEYS.len(), "a text without its {lang:?}");
+            assert_eq!(html_count, HTML_KEYS.len(), "a marked-up text without its {lang:?}");
+            assert_eq!(paras_count, PARAS_KEYS.len(), "a paragraph without its {lang:?}");
+            // Chinese has no rule for a bare "on": its dictionary has the word.
+            let missing = usize::from(lang == Lang::Zh);
+            assert_eq!(rules_count + missing, RULE_MATCHERS.len(), "a rule without its {lang:?}");
         }
 
-        // All 4 unnormalized raw keys are preserved in DICT_KEYS (743/743 fidelity).
+        // Keys are kept as written, runs of spaces included.
         for raw_key in ["Overview  (1)", "Model  (2)", "Requests  (3)", "Chat  (4)"] {
             for lang_idx in 0..6 {
                 assert!(
@@ -1002,6 +1039,10 @@ mod tests {
     #[test]
     fn t_err_multi_sentence_and_cjk_space_collapse() {
         assert_eq!(t_err(Lang::Zh, ""), "");
+        assert_eq!(
+            t_err(Lang::Zh, "D:\\x y: no such folder or file on this machine"),
+            "D:\\x y：本机没有这个文件夹或文件"
+        );
 
         let err = "Not enough VRAM: 12.0 / 24.0 GB used by other apps. Close other apps to free at least 4.5 GB VRAM, or use a smaller quantization.";
         let zh = t_err(Lang::Zh, err);
