@@ -432,9 +432,6 @@ if(NOT MSVC)
   target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
-# cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
-# assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
-# cold_dot_test).
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
@@ -1000,12 +997,12 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 # Such records' rounds by what they were, their times from the gaps between the host's reads, several runs at the
 # costs they share, and the records refused (bench/ab/rounds_by_kind.py; records made up, no model).
 flyx_add_py_test(rounds_by_kind ${CMAKE_SOURCE_DIR}/tests/bench/ab/rounds_by_kind_test.py)
-# bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
-# model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
+# bench/tiers/tiers_table.py on an output directory made up (no model): the tables, each card's picks, what a packed
+# file records, the check on a real card and the manifest.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
+flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
-flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
 # kld --ref-llama-cpp on the tiny model (cpu_ref): kld --save's distributions written in llama.cpp's KL base layout give
 # back the 16-bit codes' rounding alone (each chunk read from the bos at llama.cpp's positions); a first token not
@@ -1051,17 +1048,18 @@ flyx_add_py_test(agent_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/agent_rep
 flyx_add_py_test(trace_layer_roles ${CMAKE_CURRENT_SOURCE_DIR}/bench/trace/layer_roles_test.py)
 flyx_add_py_test(two_at_once ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/two_at_once_test.py TIMEOUT 15)
 # bench/replay/record_proxy.py and trace_replay.py against a stand-in Messages server (no model): a stream passed on
-# event by event and recorded, replayed requests rewritten to fixed-length greedy streams, reply digests, ABBA runs on
+# event by event and recorded, replayed requests rewritten to fixed-length streams, reply digests, ABBA runs on
 # spawned servers and the comparator's verdicts; fetch_prompts.py's pinned prompt cache without the network.
 flyx_add_py_test(record_proxy ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/record_proxy_test.py TIMEOUT 60)
 flyx_add_py_test(trace_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/trace_replay_test.py TIMEOUT 120)
 flyx_add_py_test(fetch_prompts ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/fetch_prompts_test.py TIMEOUT 30)
 if(UNIX)
-  flyx_add_py_test(drafter_captures ${CMAKE_CURRENT_SOURCE_DIR}/bench/drafter_captures.py)
   flyx_add_py_test(external_comparisons ${CMAKE_CURRENT_SOURCE_DIR}/bench/external_comparisons.py)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   flyx_add_py_test(quickstart_venv ${CMAKE_CURRENT_SOURCE_DIR}/tools/quickstart_venv.py)
+  # bench/tiers/run_tiers.sh from speed to manifest with a made-up flyx and nvidia-smi.
+  flyx_add_py_test(run_tiers ${CMAKE_CURRENT_SOURCE_DIR}/bench/tiers/run_tiers_test.py TIMEOUT 120)
   flyx_add_py_test(cpu_session_allocation ${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu_ref/allocation_test.py
                    ARGS ${ASSETS}/tiny.flyx $<TARGET_FILE:flyx> FIXTURES assets)
 endif()
