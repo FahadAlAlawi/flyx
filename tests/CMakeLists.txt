@@ -529,6 +529,9 @@ flyx_register_test(span_overlap span_overlap_test)
 # The pinned memory of a plan's write-backs against a byte-by-byte model (pure CPU).
 flyx_add_unit_test(host_write_backs_test backends/cuda/runtime/paged/host_write_backs_test.cpp)
 flyx_register_test(host_write_backs host_write_backs_test)
+# The page-locked memory a load opens on a thread of its own while it packs: its pieces, order, failures (pure CPU).
+flyx_add_unit_test(pinned_opener_test backends/cuda/runtime/paged/pinned_opener_test.cpp Threads::Threads)
+flyx_register_test(pinned_opener pinned_opener_test)
 # The tail preload's chunks against critical pulls: link-rate chunk sizes, deadline order (pure CPU).
 flyx_add_unit_test(restore_pacing_test backends/cuda/runtime/paged/restore_pacing_test.cpp)
 flyx_register_test(restore_pacing restore_pacing_test)
