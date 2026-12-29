@@ -7,7 +7,8 @@
 //   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
 //                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
-//   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/prompt_pass.cpp  prefill passes
+//   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
@@ -2756,7 +2757,7 @@ struct Pass {
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
   int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes
-  // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
+  // A layer-major pass's multimodal rows (prompt_pass.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
   // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
   const int* embed_lo = nullptr;
   // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
@@ -3128,6 +3129,10 @@ bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share)
 // runtime/sleep.cpp: sleeps about `us` microseconds (on Windows a high-resolution timer: at least ~0.5 ms)
 void sleep_us(int64_t us);
 
+// runtime/prompt_pass.cpp
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
+int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
+
 // runtime/runner.cpp
 // A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
@@ -3150,8 +3155,6 @@ bool same_target(const flyx_plan* a, const flyx_plan* b);
 void sync_stream(flyx_seq* s);
 void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
-int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
-int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
 int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
