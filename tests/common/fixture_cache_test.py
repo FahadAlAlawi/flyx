@@ -32,7 +32,7 @@ class FixtureCacheTest(unittest.TestCase):
             (folder / "hf_target").mkdir()
             (folder / "hf_target/config.json").write_bytes(b"{}")
 
-        fixture_cache.ensure(out, "core", lambda _: digest, ("tiny.flyx",), generate)
+        fixture_cache.ensure(out, "core", lambda: digest, ("tiny.flyx",), generate)
         self.assertEqual(json.loads((out / ".inputs-core").read_text())["digest"], digest)
         self.assertEqual((out / "tiny.flyx").read_bytes(), digest.encode())
         self.assertEqual((out / "hf_target/config.json").read_bytes(), b"{}")
@@ -57,6 +57,71 @@ class FixtureCacheTest(unittest.TestCase):
         self.build("second")
         self.build("third")
         self.assertEqual(len(self.generated), 2)
+
+    def test_derived_group(self):
+        # The same inputs can live in different build trees. Other groups in the directory do not own them.
+        def export(out):
+            def made_from():
+                return fixture_cache.inputs_digest(__file__, (), assets=(out, ("tiny.flyx", "hf_target/config.json")))
+
+            def generate(stage):
+                self.generated.append("export")
+                (stage / "tiny.gguf").write_bytes((out / "tiny.flyx").read_bytes())
+
+            fixture_cache.ensure(out, "gguf", made_from, ("tiny.gguf",), generate)
+
+        first, second = self.build("first"), self.build("second")
+        export(first)
+        (second / "other.gguf").write_bytes(b"unrelated")
+        export(second)
+        (second / "tiny.gguf").write_bytes(b"damaged")
+        export(second)
+        self.assertEqual((second / "tiny.gguf").read_bytes(), b"a" * 64)
+        self.assertEqual(self.generated, ["a" * 64, "export"])
+        (second / "tiny.flyx").write_bytes(b"b" * 64)
+        export(second)
+        self.assertEqual((second / "tiny.gguf").read_bytes(), b"b" * 64)
+        self.assertEqual((first / "tiny.gguf").read_bytes(), b"a" * 64)
+        self.assertEqual(self.generated, ["a" * 64, "export", "export"])
+
+    def test_missing_required_output(self):
+        with self.assertRaisesRegex(RuntimeError, "missing generated"):
+            fixture_cache.ensure(self.root / "first", "core", lambda: "a" * 64, ("missing",), lambda stage: None)
+        self.assertFalse(list(self.cache.rglob("*.zip")))
+        self.assertFalse((self.root / "first/.inputs-core").exists())
+
+    def test_generator_edited_while_preparing_another_group(self):
+        def first(stage):
+            nonlocal digest
+            (stage / "model").write_text("first")
+            digest = "b" * 64
+
+        groups = [("first", lambda: "c" * 64, ("model",), first),
+                  ("second", lambda: digest, ("tokens",), lambda stage: (stage / "tokens").write_text("stale"))]
+        with patch.dict(os.environ, FLYX_FIXTURE_CACHE="off"):
+            for warm in (False, True):
+                with self.subTest(warm=warm):
+                    digest = "a" * 64
+                    out = self.root / ("warm" if warm else "cold")
+                    if warm:
+                        fixture_cache.ensure(out, *groups[1])
+                    with self.assertRaisesRegex(RuntimeError, "second inputs changed"):
+                        fixture_cache.ensure_groups(out, groups)
+                    self.assertEqual((out / "tokens").exists(), warm)
+
+    def test_long_cache_paths(self):
+        volume = self.root / ("v" * 120) / ("w" * 120) / ("x" * 40)
+        cache = self.root / ("c" * 110)
+        fixture_cache._cache_path(volume).mkdir(parents=True)
+        for path in (cache, volume.parents[1]):
+            self.addCleanup(shutil.rmtree, fixture_cache._cache_path(path), ignore_errors=True)
+        os.environ.update(FLYX_FIXTURE_CACHE=str(cache), FLYX_FIXTURE_SHARE=str(volume))
+        self.build("first")
+        with patch.dict(os.environ, FLYX_FIXTURE_SHARE=""):
+            self.build("second")
+        os.environ["FLYX_FIXTURE_CACHE"] = str(self.cache)
+        self.build("third")
+        self.assertEqual(len(self.generated), 1)
 
     def test_partial_install(self):
         out = self.build("first")
@@ -84,7 +149,7 @@ class FixtureCacheTest(unittest.TestCase):
         out = self.root / "second"
         digests = iter(("a" * 64, "b" * 64))
         with self.assertRaisesRegex(RuntimeError, "inputs changed"):
-            fixture_cache.ensure(out, "core", lambda _: next(digests), ("tiny.flyx",), self.fail)
+            fixture_cache.ensure(out, "core", lambda: next(digests), ("tiny.flyx",), self.fail)
         self.assertFalse((out / ".inputs-core").exists())
 
     def test_unavailable_cache(self):
@@ -110,7 +175,7 @@ class FixtureCacheTest(unittest.TestCase):
             raise RuntimeError("interrupted")
 
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
-            fixture_cache.ensure(self.root / "first", "core", lambda _: "a" * 64, ("tiny.flyx",), fail)
+            fixture_cache.ensure(self.root / "first", "core", lambda: "a" * 64, ("tiny.flyx",), fail)
         self.assertFalse((self.root / "first/.inputs-core").exists())
         self.build("second")
         self.assertEqual(len(self.generated), 1)
@@ -175,7 +240,7 @@ class FixtureCacheTest(unittest.TestCase):
         is_dir = Path.is_dir
 
         def unavailable(path):
-            if path == volume:
+            if path == fixture_cache._cache_path(volume):
                 raise OSError("mount unavailable")
             return is_dir(path)
 
