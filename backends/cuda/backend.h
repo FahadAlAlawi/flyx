@@ -1153,6 +1153,7 @@ struct SlabSink {
   size_t cursor = 0;
   bool device = false;
   bool measure_only = false;
+  std::vector<size_t> pieces;  // where each weight carved begins
   void* carve(size_t bytes) {
     if (bytes == 0) return nullptr;
     const size_t aligned = (cursor + 255) & ~size_t(255);
@@ -1162,6 +1163,7 @@ struct SlabSink {
                               std::to_string(capacity));
     }
     cursor = end;
+    pieces.push_back(aligned);
     if (measure_only) {
       return reinterpret_cast<void*>(uintptr_t(0x10000) + aligned);
     }
