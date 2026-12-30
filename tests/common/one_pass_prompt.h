@@ -42,7 +42,7 @@ inline plan::HardwareSpeeds hardware_of(const plan::PrefillStepSpeeds& s) {
   h.pcie_d2h_bytes_per_ms = s.pcie_d2h_bytes_per_ms;
   h.stage_bytes_per_ms = s.stage_bytes_per_ms;
   h.decode_copy_bytes_per_ms = s.decode_pageable_copy_bytes_per_ms;
-  h.host_read_bytes_per_ms = s.pcie_mapped_bytes_per_ms > 0.0 ? s.pcie_mapped_bytes_per_ms : s.pcie_h2d_bytes_per_ms;
+  h.host_read_bytes_per_ms = s.host_read_bytes_per_ms > 0.0 ? s.host_read_bytes_per_ms : s.pcie_h2d_bytes_per_ms;
   h.host_pin_alloc_bytes_per_ms = s.host_pin_alloc_bytes_per_ms;
   h.vmm = s.vmm;
   h.gpu_hbm_bytes_per_ms = 1e15;

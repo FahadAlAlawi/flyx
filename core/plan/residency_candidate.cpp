@@ -124,7 +124,7 @@ class Candidate {
     if (o.kind != ObjectKind::embed_weights || input_.fixed_host_pageable[id] != 0) return false;
     const uint64_t rows = index_.in_place_bytes(id);
     const double h2d = input_.speeds.pcie_h2d_bytes_per_ms;
-    const double mapped = input_.speeds.pcie_mapped_bytes_per_ms > 0 ? input_.speeds.pcie_mapped_bytes_per_ms : h2d;
+    const double mapped = input_.speeds.host_read_bytes_per_ms > 0 ? input_.speeds.host_read_bytes_per_ms : h2d;
     return rows > 0 && mapped > 0 && h2d > 0 && double(rows) / mapped < double(o.bytes) / h2d;
   }
 
