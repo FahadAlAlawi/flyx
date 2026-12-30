@@ -73,6 +73,7 @@ OUTPUTS = (
     "chat_cases.json", "tiny_draft.flyx", "tiny_block8.flyx", "tiny_block7.flyx",
     "tiny_window.flyx", "golden_window.json", "tiny_draft_window.flyx", "tiny_draft_1layer.flyx",
     "tiny_causal.flyx", "golden_causal.json", "tiny_draft_causal.flyx", "tiny_w4a4_a16.flyx",
+    "tiny_w4a4_f32_table.flyx",
     "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
     "tiny_llama_nvfp4.flyx", "golden_llama_nvfp4.json", "tiny_llama_lora.flyx", "golden_llama_lora.json",
     "tiny_llama_nvfp4_lora.flyx", "golden_llama_nvfp4_lora.json", "tiny_dspine.flyx", "golden_dspine.json",
@@ -776,6 +777,14 @@ def make_core(out: str):
     convert(wq, os.path.join(out, "tiny_w4a4.flyx"), None, log=lambda *_: None, activations="nvfp4")
     # The same weights in a file that says bf16 inputs: --activations nvfp4/bf16 gives it the first file's NVFP4 ones.
     convert(wq, os.path.join(out, "tiny_w4a4_a16.flyx"), None, log=lambda *_: None, activations="bf16")
+    # Its token table stored in float32, of values bf16 does not hold: the engines hold it as bf16.
+    from safetensors.torch import load_file, save_file
+    wt = os.path.join(out, "hf_w4a4_f32_table")
+    shutil.copytree(wq, wt, dirs_exist_ok=True)
+    st = load_file(os.path.join(wq, "model.safetensors"))
+    st = {k: v.float() * (1 + 2 ** -11) if k.endswith("embed_tokens.weight") else v for k, v in st.items()}
+    save_file(st, os.path.join(wt, "model.safetensors"))
+    convert(wt, os.path.join(out, "tiny_w4a4_f32_table.flyx"), None, log=lambda *_: None, activations="nvfp4")
     # Llama's attention without q/k norms (MiniCPM5's layers), with MiniCPM5's pre-tokenizer: no
     # drafter, golden from transformers.  Made last, so the random weights above stay what they were.
     ldir = os.path.join(out, "hf_llama")
@@ -897,7 +906,7 @@ def make_core(out: str):
           f"tiny_gdn128.flyx, golden_gdn128.json, tiny_draft.flyx, tiny_block8.flyx, tiny_block7.flyx, "
           f"tiny_window.flyx, golden_window.json, "
           f"tiny_draft_window.flyx, tiny_draft_1layer.flyx, tiny_causal.flyx, golden_causal.json, "
-          f"tiny_draft_causal.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, "
+          f"tiny_draft_causal.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, tiny_w4a4_f32_table.flyx, "
           f"tiny_llama_nvfp4.flyx, golden_llama_nvfp4.json, tiny_llama_lora.flyx, golden_llama_lora.json "
           f"({nlora} prompts), tiny_llama_nvfp4_lora.flyx, golden_llama_nvfp4_lora.json, tiny_dspine.flyx, "
           f"golden_dspine.json, tiny_dspine_window.flyx, golden_dspine_window.json, tiny_draft_dspine.flyx, "
