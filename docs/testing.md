@@ -26,8 +26,8 @@ against two implementations that are not ours, outside ctest because they need o
 runs with `-I`), and its published files by a driver that needs a GPU, llama.cpp and the files:
 
 ```sh
-python -I tests/e2e/nemochonk_external.py --llama-cpp ~/llama.cpp/build/bin ~/flyx-build/nemochonk   # libllama, ctypes
-python -I tests/e2e/nemochonk_external.py --automodel ~/Automodel ~/flyx-build/nemochonk             # NeMo Automodel
+python -I tests/e2e/nemochonk_external.py --llama-cpp ~/llama.cpp/build/bin ~/flyx-build/assets/nemochonk   # libllama, ctypes
+python -I tests/e2e/nemochonk_external.py --automodel ~/Automodel ~/flyx-build/assets/nemochonk             # NeMo Automodel
 python tests/e2e/check_nemochonk.py --bin ~/flyx-build/bin --llama ~/llama.cpp/build/bin --work ~/nemochonk-checks \
     --model Nano-MXFP4.gguf --mtp mtp-Nano-MXFP4.gguf --texts T1.txt T2.txt ...
 ```
@@ -44,11 +44,10 @@ another build's (`--base-bin`): its steps `kl`, `chunked`, `mtp`, `precision`, `
 `compare`, which run by default, and `flash` for NemoChonk Flash, chosen with `--steps`. A step without the inputs it
 needs is reported as not run. Its docstring gives each step's commands and bars; it prints one table.
 
-CI runs on hosted runners without a GPU: every pull request the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`), and
-the CUDA build, compiled and not run (`cuda-compile`), when it touches its paths; every night the CPU tests on Windows
-and the CUDA build; and a published release's
-assets on seven Linux distributions and Windows. The GPU suite (`tools/ci/gpu.sh`) runs on a maintainer's machine:
-there is no GPU runner. See [tools/ci/README.md](../tools/ci/README.md).
+Every pull request and push to `main` runs the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`). Changes matching
+the CUDA workflow's paths also compile the CUDA build. Every night CI runs the CPU tests on Windows and compiles
+CUDA on Ubuntu. Release checks cover seven Linux distributions and Windows. Hosted runners have no GPU, so the
+GPU suite (`tools/ci/gpu.sh`) runs on a maintainer's machine. See [tools/ci/README.md](../tools/ci/README.md).
 
 ---
 
@@ -103,8 +102,19 @@ measurement options and for shapes no released model has ([building.md](building
 reported as skipped, whatever else it printed (its output says so). The gates in `AGENTS.md` are a `dev` build's, which
 skips none of them.
 
-The fixtures `make_assets` makes (`make_tiny.py --group core`) carry a digest and stamp in the assets directory
-(`.inputs-core`): they are made again only when what they are made from changed.
+CTest keeps generated model fixtures under `<build>/assets/`. Give each independent generator its own directory
+so that tests can set up their fixtures in parallel and CI can cache them separately.
+
+| Directory | Producer | Reuse |
+|---|---|---|
+| `core/` | `make_assets` followed by `make_gguf_assets`, which reads the tiny models in place | `.inputs-core` and the individual GGUF generators' stamps |
+| `nemochonk/` | `make_nemochonk` | `nemochonk.stamp` |
+| `qwen4exp/` | `make_qwen4exp` | Generated on each run |
+| `inkling2/` | `inkling2_test`, with a directory per backend or variant | Other tests share the `cpu_ref/` fixture |
+| `pixtral_oracle/` | `pixtral_oracle.py` | Private to the oracle test |
+
+Generators with stamps rebuild when an input changes or an expected file is missing, including after a CI cache hit.
+The [CI cache groups](../tools/ci/README.md#caches) separate models with independent stamps even within `core/`.
 
 **The GPU's slots.** Every test preset runs 8 tests at once and hands the GPU tests out over
 `tests/gpu_resources.json`: one GPU of 8 slots, a slot a test, the same as `-j 8` alone gave them. CPU tests take no
