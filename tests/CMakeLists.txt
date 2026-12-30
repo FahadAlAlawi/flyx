@@ -174,14 +174,19 @@ endfunction()
 # definitions match flyx_core's public interface, avoiding re-parsing ~25k lines per test target.
 add_library(flyx_test_pch STATIC common/pch_anchor.cpp)
 target_link_libraries(flyx_test_pch PUBLIC flyx_core)
-target_precompile_headers(flyx_test_pch PRIVATE ${FLYX_PCH_JSON})
+# GCC rejects a static library's -fPIC header in the -fPIE executables that all reuse it.
+if(CMAKE_POSITION_INDEPENDENT_CODE AND CMAKE_CXX_COMPILE_OPTIONS_PIE)
+  set_property(TARGET flyx_test_pch PROPERTY POSITION_INDEPENDENT_CODE OFF)
+  target_compile_options(flyx_test_pch PRIVATE ${CMAKE_CXX_COMPILE_OPTIONS_PIE})
+endif()
+flyx_precompile_headers(flyx_test_pch PRIVATE ${FLYX_PCH_JSON})
 
 function(flyx_add_unit_test target source)
   cmake_parse_arguments(ARG "NO_PCH" "" "" ${ARGN})
   add_executable(${target} ${source})
   target_link_libraries(${target} PRIVATE flyx_core ${ARG_UNPARSED_ARGUMENTS})
   if(NOT ARG_NO_PCH AND NOT target STREQUAL "cold_dot_test")
-    target_precompile_headers(${target} REUSE_FROM flyx_test_pch)
+    flyx_precompile_headers(${target} REUSE_FROM flyx_test_pch)
   endif()
 endfunction()
 
@@ -417,11 +422,15 @@ set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models L
 # backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
 add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
-# Each flavour has its own golden. Start the larger Flash case first and let CTest run Nano alongside it.
+# Each flavour has its own golden. Let CTest run them alongside one another.
 foreach(flavour IN ITEMS flash nano)
   add_test(NAME nemochonk_cpu_ref_${flavour} COMMAND nemochonk_e2e_test ${nemochonk_assets} cpu_ref ${flavour})
   set_tests_properties(nemochonk_cpu_ref_${flavour} PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
 endforeach()
+# Approximate seconds on the reference backend. A build tree with timings for the old combined test
+# would otherwise start both new tests after nearly all the short ones.
+set_property(TEST nemochonk_cpu_ref_flash PROPERTY COST 300)
+set_property(TEST nemochonk_cpu_ref_nano PROPERTY COST 150)
 # NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
