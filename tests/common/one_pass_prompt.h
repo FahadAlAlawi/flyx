@@ -150,9 +150,6 @@ inline std::shared_ptr<const plan::PrefillPricing> price_as_one_pass(const OnePa
     Mask codes = mask(prompt.build_move_in_source_mask, prompt.move_in_source);
     return codes.empty() ? Mask(m.objects.size(), plan::kMoveInUnpriced) : codes;
   };
-  in.must_be_resident = [&](const interfaces::ResourceManifest&) {
-    return mask(prompt.build_must_be_resident_mask, prompt.must_be_resident);
-  };
   in.move_in_outside = [&](const interfaces::ResourceManifest&) { return prompt.move_in_outside; };
   held->pricing.emplace(in);
   return {held, &*held->pricing};

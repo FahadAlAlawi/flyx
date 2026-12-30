@@ -103,9 +103,6 @@ struct ResidencySolverInput {
   // Required per-object flag: 1 if the host copy the load made of the object is pageable, 0 if pinned (or if it has
   // none).
   std::vector<uint8_t> fixed_host_pageable;
-  // Optional per-object flag: 1 if the object is session-permanent resident on GPU with no host copy
-  // (session_resident_no_host); solver must always keep it Keep::resident with 0 host backing.
-  std::vector<uint8_t> must_be_resident;
   // Optional per-object code for where the object's valid copy starts this pass (empty = unknown, every object alike):
   // 0 = no valid device copy, 1 = a valid device copy is already resident (RuntimeStateSnapshot::active_weights);
   // Other codes are kMoveIn* constants. The allocation weighs what keeping a weight adds to that move; the pricing
@@ -125,7 +122,6 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
   OtherPhaseMaskFn build_decode_resident_mask;
   OtherPhaseMaskFn build_fixed_host_pageable_mask;
-  OtherPhaseMaskFn build_must_be_resident_mask;
   OtherPhaseMaskFn build_move_in_source_mask;
   BudgetForShapeFn budget_for_shape;  // optional: a shape it answers nullopt for is skipped before it is built
   std::vector<HandPlanShape> candidate_shapes;

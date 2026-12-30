@@ -61,7 +61,6 @@ void read_objects(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry
       if (t.home.resident_keys.count(key) == 0) g->kv_off_device_bytes += bytes;
     } else if (is_weight_object_kind(o.kind)) {
       g->weight_bytes += o.bytes;
-      if (t.session_resident(o)) continue;
       (st.pageable_weight(key) ? g->pageable_bytes : g->pinned_bytes) += o.bytes;
     }
   }
@@ -79,7 +78,7 @@ void read_steps(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry* 
       const ResourceObject& o = m.objects[size_t(u.object)];
       if (is_weight_object_kind(o.kind)) {
         weights += u.bytes;
-        if (!t.session_resident(o) && st.pageable_weight(object_key_of(o))) pageable += u.bytes;
+        if (st.pageable_weight(object_key_of(o))) pageable += u.bytes;
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
         kv += u.bytes;
       }
