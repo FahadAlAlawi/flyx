@@ -6140,12 +6140,13 @@ void env_aliases() {
       blocks[1].moe = kept;
       return exact;
     };
-    require(one([](auto& f) { f.act = FLYX_MOE_SITU; }) &&
+    require(one([](auto& f) { f.act = FLYX_MOE_SITU; }) && one([](auto& f) { f.act = FLYX_MOE_GELU_TANH; }) &&
                 one([](auto& f) { f.gate = f.up = f.gate_up, f.gate_up = -1; }),
-            "NVFP4 decode: bf16 rows of SiTU, and a gate and an up stored apart, take the exact SiTU");
-    require(!one([](auto& f) { f.act = FLYX_MOE_GELU_TANH; }) && !one([](auto& f) { f.down_b = 0; }) &&
+            "NVFP4 decode: bf16 rows of SiTU or GELU, and a gate and an up stored apart, take the exact activation");
+    require(!one([](auto& f) { f.act = FLYX_MOE_SWIGLU_OAI; }) && !one([](auto& f) { f.down_b = 0; }) &&
                 !one([](auto& f) { f.latent = 32; }),
-            "NVFP4 decode: bf16 rows the CPU does not compute (GELU, biases, latent experts) keep the fast one");
+            "NVFP4 decode: bf16 rows the CPU does not compute (the clamped SwiGLU, biases, latent experts) keep the "
+            "fast one");
     // Separate gate/up NVFP4 blocks (separate_gate_up = 1) resolve to the q8exact bundle and moe_pairs_f16=1 too.
     flyx_tensor_view sep_views[3] = {};
     flyx_weight sep_weights[3] = {};
@@ -7076,7 +7077,9 @@ void nvfp4_experts_and_rates_keys() {
     require(nvfp4_expert_file(gateless_desc) && gateless_bo.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8,
             "NVFP4 experts with no gate (relu^2) take the 8-bit rounds");
     gateless.moe.act = FLYX_MOE_GELU_TANH;
-    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts of another activation keep the tensor-core rounds");
+    require(nvfp4_expert_file(gateless_desc), "NVFP4 experts of GELU take the 8-bit rounds");
+    gateless.moe.down_b = 0;
+    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts with biases keep the tensor-core rounds");
   }
   // pack_expert_nvfp4's AVX2/SWAR path matches the scalar definition bit for bit, 0x7F -> 0 and 0xFF throwing.
   {
