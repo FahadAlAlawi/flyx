@@ -81,6 +81,9 @@ struct DecodeRoundModel {
   // PlanAllocator::expert_cache_live_layers; before a publish, those the solve gave it,
   // UnifiedPlan::expert_cache_layers); null: none.
   const std::vector<int>* cache_layers = nullptr;
+  // Share of touches the shared capacity misses where the solve has measured gains
+  // for this round shape. Other shapes price the experts at their stated locations.
+  std::unordered_map<int, double> cache_misses;
   // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k).
   const interfaces::ModuleNode* tree = nullptr;
   const interfaces::SessionKvGeometry* kv_geometry = nullptr;  // the session's: what its hosted caches fetch

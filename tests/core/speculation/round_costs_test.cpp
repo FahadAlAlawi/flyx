@@ -538,6 +538,45 @@ void a_slow_tree_gives_way(bool longer_history) {
                                     ms(spec.cost(2, 100)) + " against the chain's " + ms(spec.cost(1, 100)) + ")");
 }
 
+void lookup_verification_costs() {
+  const std::vector<int> narrower = {-1, 0, 1};
+  const std::vector<double> load = {40., 72., 136.};
+  RoundCosts c;
+  c.reset(load, 64, &narrower);
+  c.observe_verifier(32., 10.);
+  check(c.cost(0, 64) == 40., "a cheaper chain at load cannot rule out extra work on the lookup path");
+  c.observe_verifier(42., 10.);
+  check(c.cost(0, 64) == 10. && c.cost(1, 64) == 18. && c.cost(2, 64) == 34.,
+        "a chain prices a like-sized verification and keeps the relative cost of wider lookups");
+  check(!c.learned(0) && !c.learned(2) && c.load_ms(0) == 40., "no lookup observation or change to the load timing");
+  c.observe(2, 64, 60.);
+  c.observe_verifier(42., 30.);
+  check(c.learned(2) && c.cost(2, 64) > 34. && c.cost(0, 64) == 10. && c.cost(1, 64) == 18.,
+        "a costly wide lookup raises its own price and fixes the prior scale for narrower widths");
+  c.layout_changed();
+  check(!c.learned(2) && c.cost(2, 64) == 136., "a new layout needs new verification times");
+  c.observe_verifier(42., 80.);
+  check(c.cost(0, 64) == 40., "extra drafting work cannot inflate the lookup price");
+  c.observe_verifier(42., 10.);
+  check(c.cost(0, 64) < 40., "the new layout can calibrate its priors again");
+  c.reset(load, 64, &narrower);
+  c.observe(0, 64, 40.);
+  c.observe_verifier(42., 10.);
+  check(c.cost(0, 64) == 40. && c.cost(1, 64) == 72. && c.cost(2, 64) == 136.,
+        "a chain cannot make a wider lookup as cheap as the narrow one that already ran");
+  c.reset(load, 64, &narrower);
+  c.observe_verifier(42., 10.);
+  c.observe(0, 64, 8.);
+  const double measured = c.cost(0, 64);
+  c.observe_verifier(42., 30.);
+  check(measured < 10. && c.cost(0, 64) == measured && near(c.cost(1, 64), measured * 1.8, 1e-10) &&
+            near(c.cost(2, 64), measured * 3.4, 1e-10),
+        "after calibration the first lookup sets the scale for its unmeasured neighbours");
+  c.reset(load, 64, &narrower, false);
+  c.observe_verifier(42., 10.);
+  check(c.cost(2, 64) == 136., "fixed prices ignore the chain");
+}
+
 void costs_that_do_not_learn() {
   const std::vector<double> load = {20.0, 30.0, 0.0};
   RoundCosts costs;
@@ -582,6 +621,7 @@ int main() {
   a_tree_costs_no_less_than_its_chain();
   a_slow_tree_gives_way(false);
   a_slow_tree_gives_way(true);
+  lookup_verification_costs();
   costs_that_do_not_learn();
   return flyx::test::finish("round_costs_test");
 }

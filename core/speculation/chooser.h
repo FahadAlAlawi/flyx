@@ -410,7 +410,9 @@ class RoundChooser {
   size_t shadow_at_ = 0;  // the sequence's length it was made at (0: none)
   int shadow_copied_ = 0;
   int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
+  bool copied_round_ = false;  // a lookup round accepted whole in this reply, timed or not
   int checked_width_ = 0;   // widest lookup tried on a verified copy in this reply, even if untimed
+  bool await_clock_ = false;  // pause probes after an untimed copy until a solo round teaches a price
   size_t copy_index_ = 0;
   double copy_ms_ = 0;  // last fully accepted lookup, for the next choice on this copy only
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
@@ -428,6 +430,7 @@ class RoundChooser {
   plan::RoundQuote lookup_quote(size_t k, bool before_read = false) const;
   size_t model_round() const;
   plan::RoundQuote model_on_match(size_t i, bool before_read = false) const;
+  int lookup_limit(int last, int matched, double model_ms) const;
   // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
   // expected to give more once wide rounds are ready (wide_ready): plan::fastest_lookup over lookup_quote.
@@ -437,6 +440,7 @@ class RoundChooser {
   // A timing trial on a verified copy, else the fastest paying lookup, else the first copy's probe.
   struct LookupChoice {
     int index = -1;
+    int last = -1;         // last eligible alternative for the scheduler
     bool probe = false;    // first copy, quote it as a long run
     bool measure = false;  // verified copy, time this width even if it currently loses
   };

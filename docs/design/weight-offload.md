@@ -258,7 +258,11 @@ quoted for that launch plus one token. The planner uses the mean for that plan a
 the model's ordinary estimate once when comparing the two rounds there. Before a later read could reveal a new
 match it counts one full model round instead. Waiting for every possible match could otherwise leave the model
 with no observations there. Each lookup or shadow observation ages the samples even if the model did not draft. Verified
-continuations keep their own probes and use the controller's ordinary estimate.
+continuations keep their own probes and use the controller's ordinary estimate. A losing probe can
+give way to a wider one as the verified copy grows. A missing time pauses these probes until a solo
+round gives a reading. Where the load used equations, a chain verifying as many rows as the narrowest
+lookup can lower the lookup prices in proportion. Only a device time counts. The first lookup
+measurement fixes the prior scale for all widths until the layout changes.
 
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
@@ -804,8 +808,9 @@ prompt displaced, then the decode layout again).
 ### Decode expert cache
 
 Where a decode layout leaves some experts in pinned host memory, the experts it keeps on the device are a cache the
-layers share. When a round routes to a cold expert, the cache can replace a resident of any layer. The layer's
-GEMMs read it from the device. The output is that of full residency bit for bit, since every expert's bytes are its own
+layers share. When a round routes to a cold expert, the cache can replace a resident of any layer in its pool,
+including a drafter the round does not run. The layer's GEMMs read it from the device. The output is that
+of full residency bit for bit, since every expert's bytes are its own
 wherever they lie. The cache needs no separate pool for resident weights. Its slots are the bytes the plan gave the resident
 experts, and an expert that leaves the device with no copy in host memory takes the place there of the one that came in:
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt
@@ -948,11 +953,15 @@ The first layout selects hot experts from prompt routes, the learned `expert_pro
 order. Later replies reuse resident experts unless prefill overwrote them. Mid-decode rebalancing skips
 cached layers, whose rounds replace experts directly.
 
-`plan::price_decode_round` charges a cached layer for part of the misses its experts' shares predict, as the cache
-keeps the experts of the last rounds: half of them with route history or a prior, a fifth of them without
-(`kCacheMissKnown`, `kCacheMissUniform`). The planner compares layouts by this price and the draft chooser starts from
-it. Only cached expert bytes receive the discount, including those read by MTP steps. Dense reads retain their full
-cost.
+When comparing layouts, the planner uses the measured gain per slot for the round's rows and draft share.
+Equal-sized slots cover the largest gains first, wherever the last reply left the experts. The uncovered
+fraction of a layer's demand predicts its misses. Without a curve for that round shape, the price uses
+the experts' shares at their assigned locations.
+
+`plan::price_decode_round` discounts predicted cache misses because consecutive rounds often revisit
+experts. It charges half of them with route history or a prior and a fifth without (`kCacheMissKnown`,
+`kCacheMissUniform`). Only cached expert reads receive the discount. A sequential MTP routes to its
+own experts once per draft step. Dense reads retain their full cost.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the

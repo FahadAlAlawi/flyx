@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -1022,8 +1023,8 @@ void poison_moe_q8(const MoeScratch& sc, int rows, int K) {
   CK(cudaMemset(sc.q8_s, 0x55, size_t(rows) * K / 16 * sizeof(float)));
 }
 
-// The fused 8-bit outputs of gateless experts where they take them (Q8_0 here: kNoLocalTable and moe_q8_fast's types),
-// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1, 4 and 16 rows (moe_bank_gate_up_q8out,
+// The fused 8-bit outputs of gateless experts (Q8_0 in rounds and passes, MXFP4 in rounds),
+// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1–4 and 16 rows (moe_bank_gate_up_q8out,
 // moe_dp4a_q8out_takes) and the prompt kernel's in a pass of 40 (moe_bank_gate_up_mmq_q8out, moe_mmq_fast_q8out_takes,
 // moe_q8_fast) give the bits of the raw up GEMM, then swiglu_moe_q8 of the same limit, with and without minima; limit
 // 0 (the plain square) gives other rows, so the limit is not dropped.
@@ -1037,7 +1038,7 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
   Launch Lfast = TL;
   Lfast.opt = &opt_fast;
   const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr}, square{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
-  for (const int rows : {1, 4, 16, 40}) {
+  for (const int rows : {1, 2, 3, 4, 16, 40}) {
     const bool pass = rows > FLYX_MAX_ROWS;
     const Launch& L = pass ? Lfast : TL;
     const bool takes = pass ? moe_mmq_fast_q8out_takes(wu.w, rows, top_k, I, H, &msc, L, FLYX_MOE_RELU2)
@@ -1045,6 +1046,8 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
     const std::string rt = tag + " rows " + std::to_string(rows);
     const std::string kernel = pass ? "mmq_q8out" : "dp4a_q8out";
     if (fast_type) expect_true("gateless " + kernel + " takes the RELU2 experts" + rt, takes);
+    if (!pass && wu.dtype == FLYX_DT_GGML_MXFP4)
+      expect_true("gateless MXFP4 q8out needs whole octets within a warp" + rt, takes == (H % 256 == 0 && H <= 1024));
     if (!takes) continue;
     const int M = rows * top_k;
     moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, L);
@@ -1067,6 +1070,28 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
       expect_true("gateless " + kernel + " of limit 0 differs" + m + rt, !(fused(square) == want));
     }
     CK(cudaFree(buf));
+  }
+}
+
+// The layer tests cover three octets and an input wider than a warp. Exercise the remaining
+// MXFP4 layouts on small matrices, including a partial octet that must keep the separate epilogue.
+void mxfp4_q8out_widths() {
+  constexpr int E = 4, R = 40, top = 2, I = 128;
+  for (int H : {96, 256, 512, 1024}) {
+    seed("mxfp4_q8out", H);
+    const ExpertSet wu = expert_set(FLYX_DT_GGML_MXFP4, E, I, H);
+    const double scale = pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64)));
+    float* x = up(randv(R * H, scale));
+    std::vector<int> ids;
+    Vec ew;
+    route_rows(R, E, top, &ids, &ew);
+    int* d_ids = up_i(ids);
+    float* raw = dev<float>(R * top * I);
+    MoeScratch sc = moe_scratch(R, top, E, H, I);
+    q8out_limit_case(wu, x, d_ids, raw, sc, " MXFP4 H " + std::to_string(H));
+    free_all({x, d_ids, raw});
+    free_scratch(sc);
+    free_mat(wu.w, false);
   }
 }
 
@@ -1201,6 +1226,9 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   std::vector<int> eidx;
   Vec ew;
   route_rows(kRows, E, top_k, &eidx, &ew);
+  // The same MXFP4 down rows must agree in a singleton, a full two-row tile and a four-row tile.
+  if (dn_dtype == FLYX_DT_GGML_MXFP4)
+    for (int r = 1; r < 4; ++r) std::copy_n(eidx.begin(), top_k, eidx.begin() + r * top_k);
   float* d_x = up(x);
   float* d_ew = up(ew);
   int* d_eidx = up_i(eidx);
@@ -1230,7 +1258,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     return result(rows);
   };
   std::vector<ExpertRun> res(size_t(kRows) + 1);
-  for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
+  for (const int rows : {1, 2, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
 
   // float64, each GEMM on the 8-bit rows it takes of its input
   auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how, bool mxfp8 = false) {
@@ -1321,7 +1349,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     float* r2 = poisoned(size_t(M) * I);
     swiglu(du, I, I, r2, I, M, 0, FLYX_MOE_RELU2, false, kLimit);
     expect_bits("RELU2 experts' moe_act_rows = relu2" + tag, down(r2, size_t(M) * I), res[16].a);
-    for (const int rows : {1, 4, 8}) {
+    for (const int rows : {1, 2, 4, 8}) {
       const size_t m = size_t(rows) * top_k;
       const std::string rt = tag + ": rows " + std::to_string(rows) + " = among 16";
       expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
@@ -1365,16 +1393,21 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     for (float* p : {du, r2, da, wide}) CK(cudaFree(p));
   }
   // rounds: relu2 into the down GEMM's 8-bit rows (swiglu_moe_q8, q8_ready) where moe_round_q8_down takes them, the
-  // bits of moe_act_rows' path
-  for (const int rows : {1, 4, 16}) {
+  // bits of moe_act_rows' path even when the next launch can start before its producer finishes
+  KernelOptions dependent = opts(TL);
+  dependent.pdl = true;
+  Launch round = TL;
+  round.opt = &dependent;
+  round.round_rows = true;
+  for (const int rows : {1, 2, 4, 16}) {
     const std::string rt = tag + " rows " + std::to_string(rows);
-    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, TL);
+    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, round);
     expect_true("moe_round_q8_down takes the RELU2 experts' down" + rt, takes);
     if (!takes) continue;
     poison_all();
-    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, round);
     swiglu_moe_q8(raw, I, I, rows * top_k, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
-    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, round, nullptr, g, nullptr, nullptr,
              NextNorm{}, true);
     expect_bits("RELU2 experts' swiglu_moe_q8 into the down GEMM = moe_act_rows" + rt, down(y, size_t(rows) * H),
                 res[size_t(rows)].y);
@@ -1723,6 +1756,67 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   free_paged(pg);
   free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act});
   free_scratch(msc);
+  free_mat(wu.w, false);
+  free_mat(wd.w, false);
+}
+
+// One expert per group. Experts 1 and 33 arrived this round, but both projections have already landed.
+// The tasks cross warp boundaries and split two experts across tiles. The CPU's pairs (-1) have no GPU task.
+void resident_first_case() {
+  constexpr int E = 65, R = 6, K = 3, M = R * K, H = 64, I = 64, dtype = FLYX_DT_GGML_MXFP4;
+  seed("resident_first", E);
+  const ExpertSet wu = expert_set(dtype, E, I, H, false), wd = expert_set(dtype, E, H, I, false);
+  const PagedExperts pg = paged_experts(wu, wd, 1, E);
+  ExpertGroupTable gu = pg.up_table(), dn = pg.down_table();
+  const std::vector<int> ids = {1, 32, 64, 64, -1, 1, 33, 1, 64, 1, 32, 64, 33, 64, 1, -1, 33, 64};
+  int* d_ids = up_i(ids);
+  float* x = up(randv(R * H, 1.0));
+  float* raw = dev<float>(M * I);
+  MoeScratch sc = moe_scratch(R, K, E, H, I);
+  const BankRange bank{0, E};
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  auto run = [&] {
+    CK(cudaMemset(raw, 0, M * I * sizeof(float)));  // The CPU's pairs have no up result.
+    const int grouped = moe_bank_gate_up_grouped(x, H, wu.w, gu, d_ids, R, K, I, H, act, false, raw, I, &sc, TL,
+                                                 false, nullptr, bank);
+    swiglu_moe_q8(raw, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, kLimit);
+    poison(sc.down_buf, M * H);
+    moe_bank_down_grouped(raw, I, wd.w, dn, d_ids, nullptr, R, K, H, I, nullptr, H, false, &sc, TL, nullptr,
+                          grouped, {bank, true}, true);
+    return down(sc.down_buf, M * H);
+  };
+  const Vec ref = run();
+  std::vector<uint32_t> state(E + 1);  // due[E], then the landed chunk counter
+  state[1] = state[33] = kExpertInRoom;
+  uint32_t* due = up_plane(state);
+  gu.arrivals = {due, due + E, pg.hosts, kExpertAheadDue};
+  dn.arrivals = {due, due + E, pg.hosts, kExpertAheadDue | kExpertDownDue};
+  expect_bits("resident-first down slots = expert order", run(), ref);
+
+  // Down reuses up's tasks. The pair runs stay in expert order, with arbitrary order inside a run.
+  constexpr MoeTask want[] = {{32, 5, 2}, {64, 10, 4}, {64, 14, 2}, {1, 0, 4}, {1, 4, 1}, {33, 7, 3}};
+  MoeTask got[std::size(want)];
+  CK(cuda_copy(got, sc.tasks, sizeof(got), cudaMemcpyDeviceToHost));
+  const auto pairs = down_i(sc.pairs, M);
+  bool seen[M]{};
+  bool ok = down_i(sc.n_tasks, 1)[0] == int(std::size(want));
+  for (size_t i = 0; i < std::size(want); ++i) {
+    const auto& t = want[i];
+    ok &= got[i].expert == t.expert && got[i].p0 == t.p0 && got[i].nb == t.nb;
+    for (int j = 0; j < t.nb; ++j) {
+      const int p = pairs[size_t(t.p0 + j)];
+      if (p < 0 || p >= M || seen[p] || ids[size_t(p)] != t.expert) ok = false;
+      else seen[p] = true;
+    }
+  }
+  for (int p = 0; p < M; ++p) {
+    ok &= seen[p] == (ids[size_t(p)] >= 0);
+    for (int j = 0; j < H; ++j) ok &= std::isfinite(ref[size_t(p) * H + j]) == seen[p];
+  }
+  expect_true("resident-first tasks and original pair slots reused by down", ok);
+  free_all({x, raw, d_ids, due});
+  free_scratch(sc);
+  free_paged(pg);
   free_mat(wu.w, false);
   free_mat(wd.w, false);
 }
@@ -2112,6 +2206,8 @@ void relu2_bf16_experts_case(int H, int I) {
 // and at every task size (relu2_mxfp8_pass_case).  Then bf16 rows (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
+  resident_first_case();
+  mxfp4_q8out_widths();
   struct Types {
     int up, down;
   };

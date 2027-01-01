@@ -99,10 +99,10 @@ constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> =
 // ---- Fast pre-staged Q8 dp4a MoE kernel (R=1 direct or R>=2 compacted tasks, BT <= 4) ----------
 // MACT: the fused activation mact's (moe_act_of: gpt-oss's instances), else SiTU's of the two betas.
 template <class F, bool FUSE_ACT, int C, int U, int BT, bool SWAP_GRID = false, int WARPS = kMoeDp4aWarps,
-          bool MACT = false, class Local = typename F::Local>
+          bool MACT = false, bool CACHE_ROWS = false, class Local = typename F::Local>
 __device__ __forceinline__ void moe_dp4a_tile(
-    const Tables& T, const Local& local, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-    const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+    const Tables& T, const Local& local, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
     const float* __restrict__ RS, const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
     const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, int e, int nb, const int* s_pids, const int* s_rids,
     float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
@@ -190,10 +190,15 @@ __device__ __forceinline__ void moe_dp4a_tile(
     for (int i = 0; i < U; ++i) {
       const int u = u0 + 32 * i;
       if (u >= units) break;
-      // A one-row tile loads the two vectors and scale once for all NC dots. For longer tiles,
-      // hold one column's decoded weights across rows, bounding the live activation registers.
-      Activation single{};
-      if constexpr (BT == 1) single = activation(rids[0], u);
+      // Keep the activation across columns for singletons and the MXFP4 down projection.
+      // Other multi-row tiles stream it to bound register use.
+      constexpr bool reuse = BT == 1 || CACHE_ROWS;
+      Activation staged[reuse ? BT : 1];
+      if constexpr (reuse) {
+#pragma unroll
+        for (int b = 0; b < BT; ++b)
+          if (b < nb) staged[b] = activation(rids[b], u);
+      }
 #pragma unroll
       for (int c = 0; c < NC; ++c) {
         uint32_t w[8];
@@ -208,7 +213,7 @@ __device__ __forceinline__ void moe_dp4a_tile(
 #pragma unroll
         for (int b = 0; b < BT; ++b) {
           if (b >= nb) break;
-          const Activation x = BT == 1 ? single : activation(rids[b], u);
+          const Activation x = reuse ? staged[b] : activation(rids[b], u);
           int s0 = 0;
           s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
           s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
@@ -312,16 +317,18 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
 struct EmptyLocal {};
 
 // MACT: gpt-oss's fused activation (moe_dp4a_tile), mact at the end where the other instances read no MoeAct.
+// The preceding launch can still be writing the staged rows and routing tables. As in q8out,
+// neither __ldg nor const __restrict__ may move their loads ahead of pdl_wait().
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG,
           bool MACT = false>
 __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps))
-    k_moe_blocks_q8_dp4a(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
+    k_moe_blocks_q8_dp4a(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+                         const uint8_t* __restrict__ W,
                          const uint16_t* __restrict__ D, const float* __restrict__ RS,
                          const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
                          const float* __restrict__ RS_up, int N_exp, int I_or_H, int K,
-                         const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
-                         const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
+                         const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs,
+                         int top_k, float situ_beta,
                          float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
                          int exact_situ, int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
                          ExpertGroupTable gt_up) {
@@ -338,6 +345,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
   // a wide projection can exceed grid.y's limit even though it needs no table here.
   if constexpr (kNoLocalTable<F> || std::is_same_v<F, FMXFP4>) {
     constexpr bool swap_grid = kNoLocalTable<F>;
+    constexpr bool cache_rows = IS_DOWN && std::is_same_v<F, FMXFP4>;
     const int task = int(swap_grid ? blockIdx.x : blockIdx.y);
     constexpr int WARPS = swap_grid && DIRECT_R1 ? 4 : kMoeDp4aWarps;
     EmptyLocal local{};
@@ -362,28 +370,26 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
       e = tk.expert;
       nb = tk.nb;
       resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
-      if (nb == 1) {
-        const int pid = __ldg(pairs + tk.p0);
-        pids[0] = pid;
-        rids[0] = IS_DOWN ? pid : (pid / top_k);
-        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, swap_grid, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
-                                                               N_exp, I_or_H, K, e, 1, pids, rids, situ_beta,
-                                                               situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
-                                                               mact);
-        return;
-      }
 #pragma unroll
       for (int b = 0; b < BT; ++b) {
-        const int pid = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
+        const int pid = b < nb ? pairs[tk.p0 + b] : 0;
         pids[b] = pid;
         rids[b] = IS_DOWN ? pid : (pid / top_k);
       }
     }
-    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, swap_grid, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
-                                                            N_exp, I_or_H, K, e, nb, pids, rids, situ_beta,
-                                                            situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
-                                                            mact);
-    return;
+    auto tile = [&](auto count) {
+      constexpr int B = decltype(count)::value;
+      moe_dp4a_tile<F, FUSE_ACT, C, U, B, swap_grid, WARPS, MACT, cache_rows>(
+          T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e, B == BT ? nb : B, pids,
+          rids, situ_beta, situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0, mact);
+    };
+    if constexpr (!DIRECT_R1) {
+      if (nb == 1) return tile(std::integral_constant<int, 1>{});
+      if constexpr (cache_rows) {
+        if (nb == 2) return tile(std::integral_constant<int, 2>{});
+      }
+    }
+    return tile(std::integral_constant<int, BT>{});
   } else {
     int e, nb;
     __shared__ typename UnitLocalType<F>::type local;
@@ -454,10 +460,13 @@ struct MoeQ8Local<F, std::void_t<typename F::Q8Local>> {
   }
 };
 
-// Block types supported by k_moe_blocks_q8_dp4a_q8out: all kNoLocalTable<F> types plus the 256-value kMoeDp4aTypes
+// Block types supported by k_moe_blocks_q8_dp4a_q8out: kNoLocalTable<F>, gateless MXFP4 and 256-value kMoeDp4aTypes
 // with compact Unit (<= 20 B) and Q8Local (<= 4 KB): IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS.
 template <class F>
-constexpr bool kMoeQ8OutType = kNoLocalTable<F> || has_moe_dp4a_variants(F::kDtype);
+constexpr bool kMoeQ8OutType = kNoLocalTable<F> || std::is_same_v<F, FMXFP4> || has_moe_dp4a_variants(F::kDtype);
+
+template <class F, bool DIRECT_R1>
+constexpr int kQ8OutWarps = std::is_same_v<F, FMXFP4> ? (DIRECT_R1 ? 8 : 4) : 16;
 
 struct MoeQ8Act {
   uint4 lo, hi;
@@ -627,6 +636,7 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
 //     decode + moe_dp4a_dot_pair streaming one row at a time (lo before hi) with next-unit pair prefetch on compact
 //     units so x[0..3] can never be CSE'd across columns (<= 51 peak GPRs, 0 spills, 2 CTAs/SM).  Gated U > 1
 //     (128-reg cap) keeps single-pass C = 2 with 2-slot column PING_PONG (U_EFF = 1).
+// MXFP4 instead assigns an octet to one or two columns, with ReLU2 after the shared transpose.
 // All paths write padded s_act[BT][34] and share the 0-ULP Q8 quantization epilogue (reading pids from s_pids[BT]).
 template <class F, int U, int BT, int WARPS, bool GATELESS = false, class Local = EmptyLocal>
 __device__ __forceinline__ void moe_dp4a_tile_q8out(
@@ -635,8 +645,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
     const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp,
     int I, int K, int e, int nb, const int* s_pids, const int* rids_in, float situ_beta, float situ_linear_beta,
     MoeQ8Out q8_out, bool exact_situ, const MoeAct& mact, float (*s_act)[34]) {
-  static_assert(WARPS == 16 && WARPS >= BT && kMoeQ8OutType<F>,
-                "q8out CTA covers one 32-column Q8 group with 16 warps for kMoeQ8OutType<F>");
+  static_assert(WARPS >= BT && kMoeQ8OutType<F> && (WARPS == kQ8OutWarps<F, true> || WARPS == kQ8OutWarps<F, false>),
+                "q8out CTA covers one 32-column Q8 group for kMoeQ8OutType<F>");
   static_assert(F::kValues % 32 == 0 && (32 % (F::kValues / 32) == 0), "q8out requires F::kValues / 32 to divide 32");
   static_assert(kNoExternalScale<F> || F::kScales <= 2, "q8out block_scales_word packs at most two 16-bit scales");
   static_assert(!MoeQ8Local<F>::kUses || sizeof(typename MoeQ8Local<F>::type) <= 4096,
@@ -647,7 +657,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   static constexpr int kUnitRegs = (int(sizeof(typename F::Unit)) + 3) / 4 + (EXT_SCALE ? F::kScales : 0);
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int grp = int(blockIdx.y);
+  const int grp = std::is_same_v<F, FMXFP4> ? int(blockIdx.x) : int(blockIdx.y);
   const int col_base = grp * 32;
   const float rs = RS ? RS[e] : 1.f;
   [[maybe_unused]] const float rs_u = (!GATELESS && W_up) ? (RS_up ? RS_up[e] : 1.f) : rs;
@@ -676,7 +686,46 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
     if constexpr (EXT_SCALE) dst_sc = block_scales_word<F>(wn_p, dn_p, blk);
   };
 
-  if constexpr (BT == 1) {
+  if constexpr (std::is_same_v<F, FMXFP4>) {
+    // A direct row spreads the output over eight warps. Grouped tiles reuse each row's activation
+    // for two columns per octet. The four roots per column keep the original warp_tree_sum order.
+    constexpr int C = 8 / WARPS;
+    const int col = C * (threadIdx.x >> 3);
+    const size_t base = (size_t(e) * N_exp + col_base + col) * units;
+    float sums[4][C][BT]{};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      if (g * 8 >= units) break;
+      const int u = g * 8 + (lane & 7);
+      MoeDecodedCol dot[C];
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        const size_t i = base + c * units + u;
+        dot[c] = moe_decode_unit<F>(T, local, F::unit(W + i * F::kStride, 0), D[i], 0);
+      }
+#pragma unroll
+      for (int b = 0; b < BT; ++b) {
+        if (b >= nb) break;
+        const auto x = moe_load_q8_act<false>(qa_base[b], qd_base[b], nullptr, u);
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+          auto& partial = sums[g][c][b];
+          moe_dp4a_dot_one<F>(dot[c], x, partial);
+#pragma unroll
+          for (int j = 1; j < 8; j <<= 1) partial += __shfl_xor_sync(~0u, partial, j);
+        }
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < BT; ++b) {
+      if (b >= nb) break;
+#pragma unroll
+      for (int c = 0; c < C; ++c) {
+        const float v = (sums[0][c][b] + sums[1][c][b]) + (sums[2][c][b] + sums[3][c][b]);
+        if (!(lane & 7)) s_act[b][col + c] = v * rs;
+      }
+    }
+  } else if constexpr (BT == 1) {
     static constexpr int PASSES = 32 / WARPS;
     static_assert(WARPS * PASSES == 32 && PASSES == 2, "BT == 1 q8out uses 2-pass C = 1");
     static constexpr int NC = GATELESS ? 1 : 2;
@@ -1066,7 +1115,9 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   if (warp < nb) {
     const int pid = s_pids[warp];
     const int i_units = I >> 5;
-    const float v = s_act[warp][lane];
+    // For MXFP4, apply the cap after the transpose so every lane participates in the division and tanh.
+    const float value = s_act[warp][lane];
+    const float v = std::is_same_v<F, FMXFP4> ? relu2(value, mact.b) : value;
     float mx = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -1092,9 +1143,10 @@ __device__ __forceinline__ void moe_dp4a_q8out_body(
     float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, int exact_situ, int bank_first, int bank_count,
     MoeAct mact, ExpertGroupTable gt, ExpertGroupTable gt_up, float (*s_act)[34], int* s_pids) {
   constexpr int BT = DIRECT_R1 ? 1 : 4;
-  constexpr int WARPS = 16;
+  constexpr int WARPS = kQ8OutWarps<F, DIRECT_R1>;
+  const int task = std::is_same_v<F, FMXFP4> ? int(blockIdx.y) : int(blockIdx.x);
   if constexpr (DIRECT_R1) {
-    const int by = int(blockIdx.x);
+    const int by = task;
     int e = eidx[by];
     if (e < 0) return;
     if (bank_count > 0) {
@@ -1108,9 +1160,8 @@ __device__ __forceinline__ void moe_dp4a_q8out_body(
                                                   e, 1, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
                                                   exact_situ != 0, mact, s_act);
   } else {
-    const int tid_y = int(blockIdx.x);
-    if (tid_y >= *n_tasks) return;
-    const MoeTask tk = tasks[tid_y];
+    if (task >= *n_tasks) return;
+    const MoeTask tk = tasks[task];
     int e = tk.expert;
     const int nb = tk.nb;
     if (int(threadIdx.x) < nb) s_pids[threadIdx.x] = pairs[tk.p0 + int(threadIdx.x)];
@@ -1143,7 +1194,7 @@ __device__ __forceinline__ void moe_dp4a_q8out_body(
 // so the fill overlaps the upstream router/grouping/staging kernel via PDL.  pdl_wait() precedes pdl_trigger() so the
 // downstream half-warp down kernel never reads stale eidx or tasks.
 template <class F, bool DIRECT_R1, int U = 1, bool GATELESS = false>
-__global__ void __launch_bounds__(32 * 16,
+__global__ void __launch_bounds__(32 * kQ8OutWarps<F, DIRECT_R1>,
                                   (U == 1 || (DIRECT_R1 && GATELESS && sizeof(typename F::Unit) <= 20)) ? 2 : 1)
     k_moe_blocks_q8_dp4a_q8out(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
                                const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
@@ -3238,24 +3289,29 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
   const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
   const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
   const int nx = I >> 5;
+  // Keep one MXFP4 expert's columns together so resident tasks can run while later experts arrive.
+  const int nt = rows == 1 ? top_k : max_tiles;
+  const dim3 grid = std::is_same_v<F, FMXFP4> ? dim3(nx, nt) : dim3(nt, nx);
+  const dim3 block(32 * (rows == 1 ? kQ8OutWarps<F, true> : kQ8OutWarps<F, false>));
   const bool gateless = mact.kind == FLYX_MOE_RELU2;
   auto dispatch = [&](auto gl_tag) {
     constexpr bool GL = decltype(gl_tag)::value;
     constexpr int U_R1 = (GL && kNoLocalTable<F> && sizeof(typename F::Unit) <= 20) ? 2 : U;
     if (rows == 1) {
-      launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, true, U_R1, GL>, dim3(top_k, nx), dim3(32 * 16), L, T, sc->q8_a,
+      launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, true, U_R1, GL>, grid, block, L, T, sc->q8_a,
                        sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K, eidx,
                        sc->tasks, sc->n_tasks, sc->pairs, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact),
                        q8_out, int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);
     } else {
-      launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U_MULTI, GL>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
+      launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U_MULTI, GL>, grid, block, L, T,
                        sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I,
                        K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k, moe_situ_beta(mact),
                        moe_situ_linear_beta(mact), q8_out, int(exact_situ), bank_first, bank_count, mact, gt_val,
                        gt_up_val);
     }
   };
-  if (gateless) dispatch(std::true_type{});
+  if constexpr (std::is_same_v<F, FMXFP4>) dispatch(std::true_type{});
+  else if (gateless) dispatch(std::true_type{});
   else dispatch(std::false_type{});
 }
 

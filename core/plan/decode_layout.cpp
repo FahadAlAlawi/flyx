@@ -3,6 +3,9 @@
 #include "core/plan/decode_layout.h"
 
 #include <algorithm>
+#include <map>
+#include <numeric>
+#include <unordered_map>
 
 #include "core/plan/pageable_stage.h"
 #include "core/plan/request_walk.h"
@@ -15,6 +18,46 @@ using interfaces::OwnerKind;
 using interfaces::ResourceObject;
 
 namespace {
+
+// The solve has gain curves for its rows and draft share. Each slot covers the next
+// largest gain in its pool, irrespective of the expert left there by the last prompt.
+// Express the uncovered demand as a fraction so the round charges each visit once.
+std::unordered_map<int, double> cache_misses(const DecodeTask& t, const DecodeDraft& d,
+                                             const std::vector<int>& layers) {
+  struct Slot {
+    double gain;
+    int layer;
+  };
+  struct Pool {
+    std::vector<Slot> slots;
+    size_t held = 0;
+  };
+  std::map<uint64_t, Pool> pools;
+  std::unordered_map<int, double> missed;
+  for (int layer : layers) {
+    const auto it = t.facts.cache_gains.find(layer);
+    if (it == t.facts.cache_gains.end()) continue;
+    const auto& ids = t.facts.experts.at(layer);
+    auto& pool = pools[t.object(ids.front()).bytes];
+    missed[layer] = 0.0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      pool.held += d.resident(ids[i]);
+      pool.slots.push_back({it->second[i], layer});
+    }
+  }
+  for (auto& [bytes, pool] : pools) {
+    const auto first = pool.slots.begin() + pool.held;
+    std::nth_element(pool.slots.begin(), first, pool.slots.end(),
+                     [](const Slot& a, const Slot& b) { return a.gain > b.gain; });
+    for (auto it = first; it != pool.slots.end(); ++it) missed.at(it->layer) += it->gain;
+  }
+  for (auto& [layer, misses] : missed) {
+    const auto& gains = t.facts.cache_gains.at(layer);
+    const double total = std::accumulate(gains.begin(), gains.end(), 0.0);
+    if (total > 0.0) misses = std::min(1.0, misses / total);
+  }
+  return missed;
+}
 
 // The rounds the plan's pageable expert stage covers: the widest a lowered round plan may run (never below the plan's
 // own), and the experts a row routes to in each layer that leaves a group pageable (0: the model does not say, and the
@@ -87,7 +130,9 @@ DecodeRoundModel round_model(const DecodeTask& t, const DecodeDraft& d, const st
 }
 
 double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers) {
-  return price_decode_round(round_model(t, d, cache_layers), t.problem.rows, t.problem.bucket_end);
+  auto model = round_model(t, d, cache_layers);
+  model.cache_misses = cache_misses(t, d, cache_layers);
+  return price_decode_round(model, t.problem.rows, t.problem.bucket_end);
 }
 
 DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache& index) {

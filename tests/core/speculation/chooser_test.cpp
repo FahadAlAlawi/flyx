@@ -421,7 +421,7 @@ void test_lookup_prices() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7}, narrower = {-1, 0};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing };
+  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing, capture };
   for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload,
                       Trial::stale, Trial::losing}) {
     const std::vector<double> prices = {4., trial == Trial::offload ? 80. : trial == Trial::losing ? 14. : 7.85};
@@ -453,6 +453,40 @@ void test_lookup_prices() {
                        trial == Trial::stale;
     check(step() == (probe ? 7 : 3), "lookup pricing: try a stale or unseen width only at an affordable solo price");
     check(step() == (trial == Trial::cheap ? 7 : 3), "lookup pricing: keep a saving, no repeated costly or untimed probe");
+  }
+
+  // The middle width loses even on a perfect copy. Its price says nothing about the next width.
+  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::offload, Trial::capture}) {
+    const std::vector<int> choices = {3, 7, 15}, parent = {-1, 0, 1};
+    const std::vector<double> prices = {4., 8.2, trial == Trial::offload ? 100. : 16.2};
+    RoundCosts clock;
+    clock.reset(prices, 0, &parent);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &choices, nullptr, &prices, nullptr, nullptr, nullptr, &clock);
+    c.begin(true);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    int middle = 0, broad = 0;
+    bool recovered = false;
+    for (int i = 0; i < 20; ++i) {
+      const RoundChoice r = c.next(seq, 0);
+      if (!r.lookup) break;
+      middle += r.width == 7;
+      broad += r.width == 15;
+      if (trial == Trial::capture && r.width == 15 && broad == 1)
+        check(recovered, "lookup pricing: wait for a valid reading after a capture");
+      const bool timed = !(trial == Trial::untimed && middle) && !(trial == Trial::capture && r.width == 7);
+      if (timed && middle && r.width == 3) recovered = true;
+      const double ms = r.width == 3 ? 4. : r.width == 15 && trial == Trial::expensive ? 32. : 10.;
+      if (timed) clock.observe(r.index, int(seq.size()), ms);
+      append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+      c.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, timed ? ms : 0., timed);
+    }
+    check(middle == 1, "lookup pricing: a losing intermediate width gets one probe");
+    if (trial == Trial::cheap || trial == Trial::capture)
+      check(broad > 1, "lookup pricing: discover and keep the cheaper wide round with a working clock");
+    else
+      check(broad == (trial == Trial::expensive ? 1 : 0), "lookup pricing: respect the clock and transfer budget");
   }
 
   // No lookup round pays at the load prices. A model drafter's rounds can still verify a copy by the shadow.
@@ -503,6 +537,99 @@ void test_lookup_prices() {
     }
   }
   check(retried && !retry.next(seq, 0).lookup, "lookup pricing: a stale width gets one try without a clock");
+}
+
+// A previous copy of seven drafts can lift every width. An unrelated repeat needs evidence
+// for each expensive width anew, even when the clock missed the last round.
+void test_copy_entry() {
+  const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15};
+  const std::vector<double> costs = {8., 10.};
+  const auto source = range(1000, 512);
+  for (const auto& [timed, cheap] : {std::pair{true, true}, std::pair{false, true}, std::pair{true, false}}) {
+    const std::vector<double> prices = {cheap ? 8. : 11., 12., 20.};
+    RoundCosts clock;
+    clock.reset(prices, 0);
+    SharedTokens seen;
+    seen.resize(widths.size());
+    seen.lookup_add(512, 0, 1., 16, 16 * 0.4);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock);
+    c.begin(true);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    auto take = [&](RoundChoice r, size_t from, bool leave = false) {
+      const double ms = timed && r.lookup ? prices[r.index] : 0.;
+      if (ms > 0) clock.observe(r.index, int(seq.size()), ms);
+      append(&seq, source, from, size_t(r.width + 1));
+      if (leave) seq.back() = 0;  // all drafts accepted, then a different bonus token
+      c.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, ms, ms > 0);
+    };
+    for (int i = 0; i < 3; ++i) {
+      std::vector<RoundCandidate> choices;
+      c.candidates(seq, 0, &choices);
+      const auto seven = std::find_if(choices.begin(), choices.end(), [](const RoundCandidate& cand) {
+        return cand.choice.lookup && cand.choice.width == 7;
+      });
+      check(seven != choices.end(), "copy: the scheduler can fit a seven-draft round");
+      if (seven == choices.end()) return;
+      c.commit(seven->choice, 0);
+      take(seven->choice, seq.size() - source.size(), i == 2);
+    }
+    const size_t restart = seq.size();
+    int verified = 0;
+    for (int expected : {-1, -1, 3, 3, 3, 7, 15}) {
+      if (expected == 3) {
+        std::vector<RoundCandidate> choices;
+        c.candidates(seq, 0, &choices);
+        for (const auto& cand : choices)
+          if (cand.choice.lookup) check(cheap && cand.choice.width <= 3, "copy: no costly scheduler alternative");
+        if (!cheap) {
+          check(!c.next(seq, 0).lookup, "copy: no eligible width leaves the model round");
+          c.cut(source.size());
+          c.begin(true);
+          seq = source;
+          append(&seq, source, 0, 64);
+          check(c.next(seq, 0).lookup, "copy: the next reply starts with no reentry limit");
+          break;
+        }
+      }
+      const RoundChoice r = c.next(seq, 0);
+      check((r.lookup ? r.width : -1) == expected,
+            "copy: first the cheap round, then only the widths the new continuation confirms");
+      if (r.lookup) {
+        verified += r.width;
+        if (verified < 7)
+          check(near(behind(c, r).lookup.ms, prices.front()), "copy: even a full round cannot yet qualify seven");
+      }
+      take(r, 384 + seq.size() - restart);  // outside the local edit window
+    }
+  }
+
+  // A lookup that consistently costs more than its load estimate isn't a fresh opportunity each reply.
+  const std::vector<int> wide = {15};
+  const std::vector<double> load = {20.};
+  RoundCosts model, slow;
+  model.reset(costs, 0);
+  slow.reset(load, 0);
+  model.observe(1, int(source.size()), costs[1]);
+  for (int i = 0; i < 32; ++i) slow.observe(0, int(source.size()), 60.);
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.4);
+  RoundChooser c;
+  c.configure(&widths, &drafters, &costs, &wide, nullptr, &load, nullptr, &seen, &model, &slow);
+  for (int reply = 0; reply < 3; ++reply) {
+    c.cut(source.size());
+    c.begin(true);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    for (int i = 0; i < 12; ++i) {
+      const RoundChoice r = c.next(seq, 0);
+      check(!r.lookup, "copy: a persistently expensive width gets no fresh probe on each reply");
+      append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+      c.result(r, true, r.width, seq, 0, true);
+    }
+  }
 }
 
 // A model round already in flight when the first match appeared gets to show what it gives there.
@@ -685,6 +812,7 @@ int main() {
   test_lookup_prices();
   test_shadow_copy();
   test_model_on_match();
+  test_copy_entry();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
   // The lookup drafter's cursor: a reply copying its source keeps drafting from there; past an edit, kLocalN tokens

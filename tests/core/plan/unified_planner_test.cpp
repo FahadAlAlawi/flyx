@@ -1867,6 +1867,68 @@ void test_drafter_weights_by_draft_share() {
         "draft share: a cached layout of one share or read rows is not served for another");
 }
 
+void add_mtp_experts(MoeRig& rig, int top_k) {
+  const MoeShape& sh = rig.shape;
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = 2048;
+  WeightBlock part;
+  part.name = "drafter 0 layer weights";
+  part.kind = ObjectKind::drafter_weights;
+  part.bytes = 32 * kMiB;
+  drafter.weights.push_back(std::move(part));
+  const int own = sh.layers;
+  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
+  moe.dims.hidden = 2048;
+  moe.dims.n_experts = sh.experts;
+  moe.dims.top_k = top_k;
+  tb.add_packed_experts(moe, own, "drafter 0 MTP", sh.experts, top_k, sh.expert_bytes_per_layer, FLYX_DT_GGML_Q4_K);
+  drafter.children.push_back(std::move(moe));
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+}
+
+// In a plain round the target can replace a resident of its idle drafter in the same cache.
+void test_idle_drafter_lends_cache_slots() {
+  MoeShape sh = expert_cache_moe();
+  sh.layers = 1;
+  sh.expert_bytes_per_layer = 2 * kGiB;
+  MoeRig rig(sh);
+  add_mtp_experts(rig, sh.top_k);
+  expert_cache_round(rig);
+  rig.req.work.speculation = true;
+  rig.req.work.draft_share = 0.0;
+  rig.req.state.expert_cache = true;
+  rig.req.state.budgets.device_bytes = 2 * kGiB;
+  ExpertHeatTable heat;
+  const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+  const auto cold = solve();
+  rig.req.expert_heat = &heat;
+  const auto empty = solve();
+  check(cold.ok && empty.ok && cold.resident_keys == empty.resident_keys && cold.exec_ms == empty.exec_ms,
+        "idle drafter: an empty heat table still prices unmeasured target experts as before");
+  heat.set_layer_prior(0, std::vector<double>(size_t(sh.experts), 1.0), /*empirical_decode=*/true);
+  const auto seed = solve();
+  if (!seed.ok || seed.expert_cache_layers != std::vector<int>{0, 1})
+    return check(false, "idle drafter: both banks take the cache: " + seed.error);
+  const interfaces::ResourceObject *target = nullptr, *idle = nullptr;
+  for (const auto& o : seed.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    if (o.owner.index == 0 && seed.resident_keys.contains(o.key)) target = &o;
+    if (o.owner.index == 1 && !seed.resident_keys.contains(o.key)) idle = &o;
+  }
+  if (!target || !idle || target->bytes != idle->bytes)
+    return check(false, "idle drafter: a target slot can hold a drafter expert");
+  auto& before = rig.req.state.prev_decode_resident_keys;
+  before = seed.resident_keys;
+  before.erase(target->key);
+  before.insert(idle->key);
+  const auto traded = solve();
+  check(traded.ok && traded.expert_cache_layers == seed.expert_cache_layers && traded.resident_keys == before,
+        "idle drafter: the cache kept the exchanged slot");
+  check(std::abs(seed.exec_ms - traded.exec_ms) < 1e-9, "idle drafter: the target still has the same cache capacity");
+}
+
 // An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) where the user asks
 // the cold experts onto the CPU: valued at the experts a row routes to by its MoE node.  The model's 8 layers route to
 // 2 of 32 experts, the MTP to 8 of 32: a round's rows touch more of the MTP's than of a layer's, so on a device that
@@ -1879,23 +1941,7 @@ void test_drafter_experts_by_their_own_routes() {
   sh.attention_every = 4;
   sh.expert_bytes_per_layer = 256 * kMiB;
   MoeRig rig(sh, 37);
-  models::common::ModelTreeBuilder tb;
-  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
-  drafter.dims.hidden = 2048;
-  WeightBlock part;
-  part.name = "drafter 0 layer weights";
-  part.kind = ObjectKind::drafter_weights;
-  part.bytes = 32 * kMiB;
-  drafter.weights.push_back(std::move(part));
-  const int own = sh.layers;
-  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
-  moe.dims.hidden = 2048;
-  moe.dims.n_experts = 32;
-  moe.dims.top_k = 8;
-  tb.add_packed_experts(moe, own, "drafter 0 MTP", 32, 8, 256 * kMiB, FLYX_DT_GGML_Q4_K);
-  drafter.children.push_back(std::move(moe));
-  auto& kids = rig.tree.children;
-  kids.insert(kids.end() - 1, std::move(drafter));
+  add_mtp_experts(rig, 8);
   // Bound to its tree: the planner reads the MTP's top_k from its MoE node.
   interfaces::BoundModelTree bound{&rig.tree, {}};
   bound.session.session_id = rig.req.work.session_id;
@@ -2628,6 +2674,45 @@ void test_native_kv_place_beside_expert_cache() {
   for (const Solved& s : all)
     check(s.hosted == (rest_ms + read_ms / s.share < s.device_ms) && s.ms <= s.device_ms,
           "native K/V beside an expert cache: hosted where that is cheaper, one read in " + std::to_string(s.share));
+}
+
+// After a prompt the cache may still hold either half of every layer. Its capacity and the measured
+// routes are the same: which experts need filling first must not decide where steady rounds read K/V.
+void test_native_kv_place_after_cache_exchanges() {
+  MoeRig rig(expert_cache_moe());
+  expert_cache_round(rig);
+  rig.req.build_manifest = [&](const ManifestRequest& mr) { return native_indexed(rig.manifest(mr), 32); };
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.req.state.active_phase = 0;
+  rig.req.state.expert_cache = true;
+  ExpertHeatTable heat;
+  const int half = rig.shape.experts / 2;
+  std::vector<double> routes(size_t(rig.shape.experts), 1.0);
+  std::fill_n(routes.begin(), half, 100.0);
+  for (int l = 0; l < rig.shape.layers; ++l) heat.set_layer_prior(l, routes, /*empirical_decode=*/true);
+  rig.req.expert_heat = &heat;
+  const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+  const auto seed = solve();
+  if (!seed.ok) return check(false, "native K/V: initial cache layout: " + seed.error);
+  KeySet hot, cold;
+  for (const auto& o : seed.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) (int(o.expert_first) < half ? hot : cold).insert(o.key);
+  rig.req.state.prev_decode_resident_keys = hot;
+  const auto warm = solve();
+  rig.req.state.prev_decode_resident_keys = cold;
+  const auto stale = solve();
+  check(warm.ok && stale.ok && warm.expert_cache_layers.size() == size_t(rig.shape.layers) &&
+            warm.expert_cache_layers == stale.expert_cache_layers && hot.size() == cold.size() && !hot.empty(),
+        "native K/V: equal-sized hot and cold seeds of the shared expert cache");
+  if (!warm.ok || !stale.ok) return;
+  check(kv_on_device(warm) == kv_on_device(stale), "native K/V: cache contents alone do not move K/V");
+  check(warm.resident_keys != stale.resident_keys && warm.resident_keys.size() == stale.resident_keys.size() &&
+            std::abs(warm.exec_ms - stale.exec_ms) < 1e-9,
+        "different seeds with the same capacity price the same steady round");
+  rig.req.state.budgets.device_bytes -= kGiB / 2;
+  const auto smaller = solve();
+  check(smaller.ok && smaller.resident_keys.size() < stale.resident_keys.size() && smaller.exec_ms > stale.exec_ms,
+        "losing cache slots makes a round more expensive");
 }
 
 void test_settled_decode_layout_guards() {
@@ -4805,6 +4890,7 @@ int main(int argc, char** argv) {
   test_holds_all_of();
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
+  test_idle_drafter_lends_cache_slots();
   test_drafter_experts_by_their_own_routes();
   test_sequential_drafter_steps_priced_a_draft();
   test_drafter_picks_priced_through_the_target_head();
@@ -4813,6 +4899,7 @@ int main(int argc, char** argv) {
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
   test_native_kv_place_beside_expert_cache();
+  test_native_kv_place_after_cache_exchanges();
   test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();

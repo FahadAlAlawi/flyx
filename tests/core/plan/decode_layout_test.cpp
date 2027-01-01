@@ -226,8 +226,17 @@ void rounds_without_drafts_price_no_drafter() {
     return price_layout_round(s.task(), off, {}) - held;
   };
   check(read_in_place() > 0.0, "a drafted round reads the drafter's weights where they are");
+  const auto expert_cost = [&](int steps) {
+    s.req.work.draft_steps = steps;
+    DecodeDraft off = d;
+    off.place(s.x.experts[0][0], ObjectLocation::host_read, false);
+    return price_layout_round(s.task(), off, {}) - price_layout_round(s.task(), d, {});
+  };
+  const double once = expert_cost(1);
+  check(once > 0.0 && expert_cost(3) > 2 * once, "each sequential draft step routes to its own experts");
   s.req.work.draft_share = 0.0;
   check(read_in_place() == 0.0, "a plain round does not draft");
+  check(expert_cost(3) == 0.0, "a plain round reads no drafter experts");
 }
 
 }  // namespace

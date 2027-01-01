@@ -80,7 +80,9 @@ struct RoutedReads {
                                      : std::min(1.0, read_bytes(u) / whole * of_layer / average);
     const double bytes = calls * whole * touched;
     share += of_layer;
-    if (keep_of(model, o) != Keep::host_read) {
+    if (const auto it = model.cache_misses.find(o.owner.index); it != model.cache_misses.end()) {
+      add_pinned(bytes, calls * experts * touched, it->second * miss_share(model, o.owner.index));
+    } else if (keep_of(model, o) != Keep::host_read) {
       device += bytes;
     } else if (by_target && cpu_computes(*model.walk, size_t(o.id))) {
       cpu += bytes;
@@ -93,10 +95,7 @@ struct RoutedReads {
                     kExpertPageableLaunchMs);
       device += bytes;
     } else {
-      const double missed = miss_share(model, o.owner.index);
-      pinned += bytes * missed;
-      pinned_experts += calls * experts * touched * missed;
-      device += bytes * (1.0 - missed);
+      add_pinned(bytes, calls * experts * touched, miss_share(model, o.owner.index));
     }
   }
 
@@ -105,6 +104,12 @@ struct RoutedReads {
   }
 
  private:
+  void add_pinned(double bytes, double count, double missed) {
+    pinned += bytes * missed;
+    pinned_experts += count * missed;
+    device += bytes * (1.0 - missed);
+  }
+
   static double miss_share(const DecodeRoundModel& model, int layer) {
     if (!model.cache_layers || std::ranges::count(*model.cache_layers, layer) == 0) return 1.0;
     return model.shares->known(layer) ? kCacheMissKnown : kCacheMissUniform;
@@ -202,9 +207,11 @@ class RoundPrice {
       if (routed_group(o)) {
         elsewhere += w->moe_n_experts > 0 ? double(u.bytes) * uniform : read_bytes(u);
         const bool by_target = st.kind == StepKind::layer;
+        // An MTP's expert groups are routed on each draft step. Only its dense
+        // weights state the repeated bytes in draft_step_bytes.
+        const double calls = st.kind == StepKind::drafter_round ? model_.draft_steps.value_or(1.0) : 1.0;
         r.experts.add(model_, o, u, by_target ? rows_ : std::max(st.rows, 1),
-                      w->moe_top_k > 0 ? w->moe_top_k : tree_routed_top_k(model_.tree, o.owner.index), 1.0 + again,
-                      by_target);
+                      w->moe_top_k > 0 ? w->moe_top_k : tree_routed_top_k(model_.tree, o.owner.index), calls, by_target);
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
         r.kv += read_bytes(u);
         if (on_host) (pageable(model_, o) ? r.kv_pageable : r.kv_pinned) += read_bytes(u);
